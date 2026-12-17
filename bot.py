@@ -5,7 +5,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
 # --- Токен бота (получите у @BotFather) ---
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "7512851904:AAHSuA5vDG1uNiFSFcOe0pYV2BW9urYFF0w")
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "ВСТАВЬТЕ_СЮДА_ВАШ_ТОКЕН")
 
 # --- Инструкции по отмене подписок (без reference-меток) ---
 INSTRUCTIONS = {
