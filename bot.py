@@ -1,6 +1,7 @@
 import os
 import io
 import csv
+import asyncio
 import sqlite3
 import threading
 from datetime import datetime, timedelta, date, time, timezone
@@ -16,6 +17,13 @@ from telegram.ext import (
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "ВСТАВЬТЕ_СЮДА_ВАШ_ТОКЕН")
 DB_PATH = "subscriptions.db"
+
+# Дополнительные ID админов через запятую в переменной окружения (необязательно)
+ADMIN_IDS = [
+    int(x.strip())
+    for x in os.environ.get("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
+]
 
 # --- Лимиты бесплатной версии ---
 FREE_MAX_SUBS = 3
@@ -154,6 +162,59 @@ def db_init():
             pro_until TEXT
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_profiles (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            last_seen TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS admins (
+            user_id INTEGER PRIMARY KEY
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def db_register_user(user):
+    if not user:
+        return
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO user_profiles (user_id, username, first_name, last_seen) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET "
+        "username = excluded.username, first_name = excluded.first_name, last_seen = excluded.last_seen",
+        (user.id, user.username, user.first_name, now_naive().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+def db_is_admin(user_id):
+    if user_id in ADMIN_IDS:
+        return True
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row is not None
+
+def db_admins_count():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM admins")
+    c = cur.fetchone()[0]
+    conn.close()
+    return c
+
+def db_add_admin(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (user_id,))
     conn.commit()
     conn.close()
 
@@ -179,6 +240,13 @@ def db_set_pro(user_id, until_dt):
         "ON CONFLICT(user_id) DO UPDATE SET pro_until = excluded.pro_until",
         (user_id, until_dt.isoformat()),
     )
+    conn.commit()
+    conn.close()
+
+def db_revoke_pro(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET pro_until = NULL WHERE user_id = ?", (user_id,))
     conn.commit()
     conn.close()
 
@@ -226,6 +294,67 @@ def db_update_next_date(sub_id, next_date_iso):
     cur.execute("UPDATE subs SET next_date = ? WHERE id = ?", (next_date_iso, sub_id))
     conn.commit()
     conn.close()
+
+def db_get_user_profile(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT user_id, username, first_name, last_seen FROM user_profiles WHERE user_id = ?",
+        (user_id,),
+    )
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+def db_get_recent_users(limit=15):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT user_id, username, first_name, last_seen FROM user_profiles "
+        "ORDER BY last_seen DESC LIMIT ?",
+        (limit,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def db_get_all_user_ids():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT user_id FROM user_profiles")
+    ids = {r[0] for r in cur.fetchall()}
+    cur.execute("SELECT user_id FROM users")
+    ids.update(r[0] for r in cur.fetchall())
+    cur.execute("SELECT DISTINCT user_id FROM subs")
+    ids.update(r[0] for r in cur.fetchall())
+    conn.close()
+    return sorted(ids)
+
+def db_get_subs_count(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM subs WHERE user_id = ?", (user_id,))
+    c = cur.fetchone()[0]
+    conn.close()
+    return c
+
+def db_get_stats():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM user_profiles")
+    total_users = cur.fetchone()[0]
+
+    now_iso = now_naive().isoformat()
+    cur.execute("SELECT COUNT(*) FROM users WHERE pro_until IS NOT NULL AND pro_until > ?", (now_iso,))
+    active_pro = cur.fetchone()[0]
+
+    cur.execute("SELECT COUNT(*) FROM subs")
+    total_subs = cur.fetchone()[0]
+
+    cur.execute("SELECT COUNT(DISTINCT user_id) FROM subs")
+    users_with_subs = cur.fetchone()[0]
+    conn.close()
+    return total_users, active_pro, total_subs, users_with_subs
 
 # --- Flask ---
 app = Flask(__name__)
@@ -300,6 +429,17 @@ def premium_keyboard():
 def upsell_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("💎 Оформить Премиум", callback_data="premium_menu")],
+        [InlineKeyboardButton("◀️ В главное меню", callback_data="back")],
+    ])
+
+def admin_menu_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Статистика", callback_data="adm_stats")],
+        [InlineKeyboardButton("👥 Пользователи", callback_data="adm_users")],
+        [InlineKeyboardButton("🎁 Выдать Премиум", callback_data="adm_grant")],
+        [InlineKeyboardButton("👑 Премиум себе (365 дн)", callback_data="adm_self_pro")],
+        [InlineKeyboardButton("📢 Рассылка", callback_data="adm_broadcast")],
+        [InlineKeyboardButton("🔄 Проверить списания", callback_data="adm_check_billing")],
         [InlineKeyboardButton("◀️ В главное меню", callback_data="back")],
     ])
 
@@ -519,8 +659,10 @@ async def daily_billing_job(context: ContextTypes.DEFAULT_TYPE):
 
 # --- Команды ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    db_register_user(update.effective_user)
     context.user_data.pop("state", None)
     context.user_data.pop("awaiting_date", None)
+    context.user_data.pop("admin_state", None)
     user_id = update.effective_user.id
     await update.message.reply_text(
         build_main_menu(user_id),
@@ -528,7 +670,40 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=main_menu_keyboard(),
     )
 
+async def myid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    db_register_user(update.effective_user)
+    await update.message.reply_text(
+        f"Ваш Telegram ID: <code>{update.effective_user.id}</code>\n\n"
+        "Скопируйте его, если нужно вписать в ADMIN_IDS.",
+        parse_mode="HTML",
+    )
+
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    db_register_user(update.effective_user)
+    user_id = update.effective_user.id
+
+    # Если админов ещё нет и ADMIN_IDS пуст — делаем первого отправителя админом
+    if not db_is_admin(user_id):
+        if db_admins_count() == 0 and not ADMIN_IDS:
+            db_add_admin(user_id)
+        else:
+            await update.message.reply_text("⛔ У вас нет доступа к админ-панели.")
+            return
+
+    context.user_data.pop("state", None)
+    context.user_data.pop("awaiting_date", None)
+    context.user_data.pop("admin_state", None)
+
+    await update.message.reply_text(
+        "🛠 <b>Админ-панель</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Выберите действие:",
+        parse_mode="HTML",
+        reply_markup=admin_menu_keyboard(),
+    )
+
 async def mysubs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    db_register_user(update.effective_user)
     user_id = update.effective_user.id
     text, kb, _ = build_subs_summary(user_id)
     await update.message.reply_text(
@@ -538,6 +713,7 @@ async def mysubs(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def myreminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    db_register_user(update.effective_user)
     user_id = update.effective_user.id
     jobs = [
         j for j in context.job_queue.jobs()
@@ -576,12 +752,14 @@ async def myreminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def checkbilling_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    db_register_user(update.effective_user)
     await check_billing(context, force_all=True, only_user_id=update.effective_user.id)
     await update.message.reply_text("🔔 Тестовая проверка списаний выполнена.")
 
 async def cancel_await(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("state", None)
     context.user_data.pop("awaiting_date", None)
+    context.user_data.pop("admin_state", None)
     await update.message.reply_text("Отменено.", reply_markup=back_keyboard())
 
 # --- Платежи ---
@@ -611,6 +789,7 @@ async def precheckout_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.pre_checkout_query.answer(ok=True)
 
 async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    db_register_user(update.effective_user)
     payment = update.message.successful_payment
     payload = payment.invoice_payload
     user_id = update.effective_user.id
@@ -649,14 +828,235 @@ async def export_csv(query, context, user_id):
         reply_markup=back_keyboard(),
     )
 
+# --- Админские экраны ---
+async def adm_show_stats(query, context):
+    total_users, active_pro, total_subs, users_with_subs = db_get_stats()
+    all_subs = db_get_all_subs()
+    total_monthly_volume = sum(monthly_cost(s[4], s[5]) for s in all_subs)
+    reminders_count = len([
+        j for j in context.job_queue.jobs()
+        if j.name and j.name.startswith("remind_")
+    ])
+
+    text = (
+        "📊 <b>Статистика бота</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"👥 Пользователей всего: <b>{total_users}</b>\n"
+        f"💎 Активных Премиумов: <b>{active_pro}</b>\n"
+        f"📋 Подписок в трекере: <b>{total_subs}</b>\n"
+        f"👤 Пользуются трекером: <b>{users_with_subs}</b>\n"
+        f"⏰ Активных напоминаний: <b>{reminders_count}</b>\n"
+        f"💰 Суммарный оборот подписок: <b>~{total_monthly_volume:.0f} ₽/мес</b>\n"
+        f"   (~{total_monthly_volume * 12:.0f} ₽/год)\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"💵 Цены: {PRICE_MONTH_STARS} Stars/мес, {PRICE_YEAR_STARS} Stars/год"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Обновить", callback_data="adm_stats")],
+        [InlineKeyboardButton("◀️ В админ-меню", callback_data="adm_back")],
+    ])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+
+async def adm_show_users(query, context):
+    users = db_get_recent_users(15)
+    if not users:
+        await query.edit_message_text(
+            "👥 Пользователей пока нет.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("◀️ В админ-меню", callback_data="adm_back")],
+            ]),
+        )
+        return
+    lines = [
+        "👥 <b>Последние пользователи (до 15)</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    keyboard = []
+    for uid, username, first_name, last_seen in users:
+        uname = f"@{username}" if username else (first_name or "—")
+        pro_until = db_get_pro_until(uid)
+        if pro_until and pro_until > now_naive():
+            status = f"💎 до {pro_until.strftime('%d.%m.%Y')}"
+        else:
+            status = "🆓 free"
+        subs_count = db_get_subs_count(uid)
+        lines.append(f"• <code>{uid}</code> — {uname} | {status} | подписок: {subs_count}")
+        keyboard.append([InlineKeyboardButton(
+            f"👤 Открыть {uid}",
+            callback_data=f"adm_user:{uid}",
+        )])
+    keyboard.append([InlineKeyboardButton("◀️ В админ-меню", callback_data="adm_back")])
+    await query.edit_message_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
+async def adm_show_user_card(query, context, uid):
+    profile = db_get_user_profile(uid)
+    pro_until = db_get_pro_until(uid)
+    subs = db_get_subs(uid)
+    if not profile and not pro_until and not subs:
+        await query.edit_message_text(
+            "Пользователь не найден в базе.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("◀️ К списку", callback_data="adm_users")],
+            ]),
+        )
+        return
+
+    username = profile[1] if profile and profile[1] else None
+    first_name = profile[2] if profile and profile[2] else None
+    uname = f"@{username}" if username else (first_name or "—")
+    if pro_until and pro_until > now_naive():
+        status = f"💎 Премиум до <b>{pro_until.strftime('%d.%m.%Y %H:%M')}</b>"
+    else:
+        status = "🆓 Бесплатный тариф"
+
+    subs_monthly = sum(monthly_cost(s[3], s[4]) for s in subs)
+    text = (
+        f"👤 <b>Пользователь {uid}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"Имя: <b>{uname}</b>\n"
+        f"Статус: {status}\n"
+        f"Подписок в трекере: <b>{len(subs)}</b>\n"
+        f"Расходы: <b>~{subs_monthly:.0f} ₽/мес</b>"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🎁 +30 дней", callback_data=f"adm_addpro:{uid}:30"),
+            InlineKeyboardButton("🎁 +365 дней", callback_data=f"adm_addpro:{uid}:365"),
+        ],
+        [InlineKeyboardButton("❌ Снять Премиум", callback_data=f"adm_revokepro:{uid}")],
+        [InlineKeyboardButton("🔄 Обновить карточку", callback_data=f"adm_user:{uid}")],
+        [InlineKeyboardButton("◀️ К списку", callback_data="adm_users")],
+    ])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+
 # --- Обработчик кнопок ---
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
+    db_register_user(query.from_user)
     context.user_data.pop("awaiting_date", None)
+    context.user_data.pop("admin_state", None)
     user_id = query.from_user.id
 
+    # --- Админские кнопки ---
+    if data.startswith("adm_"):
+        if not db_is_admin(user_id):
+            await query.edit_message_text("⛔ Доступ запрещён.")
+            return
+
+        if data == "adm_back":
+            await query.edit_message_text(
+                "🛠 <b>Админ-панель</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Выберите действие:",
+                parse_mode="HTML",
+                reply_markup=admin_menu_keyboard(),
+            )
+            return
+
+        if data == "adm_stats":
+            await adm_show_stats(query, context)
+            return
+
+        if data == "adm_users":
+            await adm_show_users(query, context)
+            return
+
+        if data.startswith("adm_user:"):
+            uid = int(data.split(":", 1)[1])
+            await adm_show_user_card(query, context, uid)
+            return
+
+        if data.startswith("adm_addpro:"):
+            _, uid_str, days_str = data.split(":")
+            uid = int(uid_str)
+            days = int(days_str)
+            current = db_get_pro_until(uid)
+            base = current if current and current > now_naive() else now_naive()
+            new_until = base + timedelta(days=days)
+            db_set_pro(uid, new_until)
+            await query.edit_message_text(
+                f"✅ Пользователю <code>{uid}</code> выдан Премиум на {days} дн.\n"
+                f"Действует до: <b>{new_until.strftime('%d.%m.%Y %H:%M')}</b>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("◀️ К карточке", callback_data=f"adm_user:{uid}")],
+                    [InlineKeyboardButton("◀️ В админ-меню", callback_data="adm_back")],
+                ]),
+            )
+            return
+
+        if data.startswith("adm_revokepro:"):
+            uid = int(data.split(":", 1)[1])
+            db_revoke_pro(uid)
+            await query.edit_message_text(
+                f"✅ С пользователя <code>{uid}</code> снят Премиум.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("◀️ К карточке", callback_data=f"adm_user:{uid}")],
+                    [InlineKeyboardButton("◀️ В админ-меню", callback_data="adm_back")],
+                ]),
+            )
+            return
+
+        if data == "adm_grant":
+            context.user_data["admin_state"] = {"type": "grant"}
+            await query.edit_message_text(
+                "🎁 <b>Выдать Премиум вручную</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Введите ID пользователя и количество дней через пробел.\n"
+                "Пример: <code>123456789 30</code>\n\n"
+                "Для отмены введите /cancel.",
+                parse_mode="HTML",
+            )
+            return
+
+        if data == "adm_self_pro":
+            current = db_get_pro_until(user_id)
+            base = current if current and current > now_naive() else now_naive()
+            new_until = base + timedelta(days=365)
+            db_set_pro(user_id, new_until)
+            await query.edit_message_text(
+                "👑 <b>Готово!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"Вам активирован Премиум на 365 дней.\n"
+                f"Действует до: <b>{new_until.strftime('%d.%m.%Y %H:%M')}</b>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("◀️ В админ-меню", callback_data="adm_back")],
+                    [InlineKeyboardButton("🏠 В главное меню", callback_data="back")],
+                ]),
+            )
+            return
+
+        if data == "adm_broadcast":
+            context.user_data["admin_state"] = {"type": "broadcast"}
+            await query.edit_message_text(
+                "📢 <b>Рассылка всем пользователям</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Отправьте текст сообщения (можно с HTML-разметкой).\n"
+                "Он будет отправлен всем известным пользователям бота.\n\n"
+                "Для отмены введите /cancel.",
+                parse_mode="HTML",
+            )
+            return
+
+        if data == "adm_check_billing":
+            await check_billing(context, force_all=True)
+            await query.edit_message_text(
+                "🔄 Проверка списаний выполнена для всех пользователей.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("◀️ В админ-меню", callback_data="adm_back")],
+                ]),
+            )
+            return
+
+    # --- Обычные кнопки ---
     if data == "back":
         context.user_data.pop("state", None)
         await query.edit_message_text(
@@ -941,9 +1341,79 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- Ввод текста ---
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    db_register_user(update.effective_user)
     text = update.message.text.strip()
     user_id = update.effective_user.id
 
+    # 0) Админские состояния
+    admin_state = context.user_data.get("admin_state")
+    if admin_state:
+        if not db_is_admin(user_id):
+            context.user_data.pop("admin_state", None)
+            return
+
+        if admin_state.get("type") == "grant":
+            parts = text.split()
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                await update.message.reply_text(
+                    "❌ Неверный формат. Введите: <code>ID дней</code>\n"
+                    "Пример: <code>123456789 30</code>\n"
+                    "Или /cancel для отмены.",
+                    parse_mode="HTML",
+                )
+                return
+            target_uid = int(parts[0])
+            days = int(parts[1])
+            if days <= 0 or days > 3650:
+                await update.message.reply_text("❌ Количество дней должно быть от 1 до 3650.")
+                return
+            current = db_get_pro_until(target_uid)
+            base = current if current and current > now_naive() else now_naive()
+            new_until = base + timedelta(days=days)
+            db_set_pro(target_uid, new_until)
+            context.user_data.pop("admin_state", None)
+            await update.message.reply_text(
+                f"✅ Пользователю <code>{target_uid}</code> выдан Премиум на {days} дн.\n"
+                f"Действует до: <b>{new_until.strftime('%d.%m.%Y %H:%M')}</b>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("◀️ В админ-меню", callback_data="adm_back")],
+                ]),
+            )
+            return
+
+        if admin_state.get("type") == "broadcast":
+            all_ids = db_get_all_user_ids()
+            context.user_data.pop("admin_state", None)
+            sent = 0
+            failed = 0
+            status_msg = await update.message.reply_text("📢 Начинаю рассылку...")
+            for uid in all_ids:
+                try:
+                    await context.bot.send_message(
+                        chat_id=uid,
+                        text=text,
+                        parse_mode="HTML",
+                    )
+                    sent += 1
+                except Exception:
+                    failed += 1
+                await asyncio.sleep(0.05)
+            await status_msg.edit_text(
+                "📢 <b>Рассылка завершена</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"✅ Доставлено: <b>{sent}</b>\n"
+                f"❌ Не доставлено: <b>{failed}</b>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("◀️ В админ-меню", callback_data="adm_back")],
+                ]),
+            )
+            return
+
+        context.user_data.pop("admin_state", None)
+
+    # 1) Ручное напоминание (своя дата)
     awaiting = context.user_data.get("awaiting_date")
     if awaiting:
         parsed = None
@@ -989,6 +1459,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # 2) Добавление подписки
     state = context.user_data.get("state")
     if not state:
         return
@@ -1091,6 +1562,8 @@ def main():
 
     application = Application.builder().token(TOKEN).build()
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("myid", myid_cmd))
+    application.add_handler(CommandHandler("admin", admin_cmd))
     application.add_handler(CommandHandler("myreminders", myreminders))
     application.add_handler(CommandHandler("mysubs", mysubs))
     application.add_handler(CommandHandler("checkbilling", checkbilling_cmd))
