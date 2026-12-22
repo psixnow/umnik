@@ -5,6 +5,7 @@ import asyncio
 import sqlite3
 import threading
 from datetime import datetime, timedelta, date, time, timezone
+from zoneinfo import ZoneInfo
 from flask import Flask
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -18,7 +19,6 @@ from telegram.ext import (
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "ВСТАВЬТЕ_СЮДА_ВАШ_ТОКЕН")
 DB_PATH = "subscriptions.db"
 
-# Дополнительные ID админов через запятую в переменной окружения (необязательно)
 ADMIN_IDS = [
     int(x.strip())
     for x in os.environ.get("ADMIN_IDS", "").split(",")
@@ -32,6 +32,22 @@ FREE_MAX_REMINDERS = 1
 # --- Цены в Telegram Stars (XTR) ---
 PRICE_MONTH_STARS = 100
 PRICE_YEAR_STARS = 800
+
+# --- Часовые пояса (Россия + популярные) ---
+TZ_PRESETS = {
+    "Europe/Kaliningrad": "Калининград (UTC+2)",
+    "Europe/Moscow": "Москва (UTC+3)",
+    "Europe/Samara": "Самара (UTC+4)",
+    "Asia/Yekaterinburg": "Екатеринбург (UTC+5)",
+    "Asia/Omsk": "Омск (UTC+6)",
+    "Asia/Krasnoyarsk": "Красноярск (UTC+7)",
+    "Asia/Irkutsk": "Иркутск (UTC+8)",
+    "Asia/Yakutsk": "Якутск (UTC+9)",
+    "Asia/Vladivostok": "Владивосток (UTC+10)",
+    "Asia/Magadan": "Магадан (UTC+11)",
+    "Asia/Kamchatka": "Камчатка (UTC+12)",
+}
+DEFAULT_TZ = "Europe/Moscow"
 
 # --- Категории для аналитики ---
 CATEGORIES = {
@@ -175,6 +191,12 @@ def db_init():
             user_id INTEGER PRIMARY KEY
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_settings (
+            user_id INTEGER PRIMARY KEY,
+            tz TEXT NOT NULL DEFAULT 'Europe/Moscow'
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -192,6 +214,37 @@ def db_register_user(user):
     )
     conn.commit()
     conn.close()
+
+def db_get_tz(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT tz FROM user_settings WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    if row and row[0] in TZ_PRESETS:
+        return row[0]
+    return DEFAULT_TZ
+
+def db_set_tz(user_id, tz):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO user_settings (user_id, tz) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET tz = excluded.tz",
+        (user_id, tz),
+    )
+    conn.commit()
+    conn.close()
+
+def get_user_tz(user_id):
+    tz_name = db_get_tz(user_id)
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return ZoneInfo(DEFAULT_TZ)
+
+def get_user_today(user_id):
+    return datetime.now(get_user_tz(user_id)).date()
 
 def db_is_admin(user_id):
     if user_id in ADMIN_IDS:
@@ -374,11 +427,19 @@ def main_menu_keyboard():
         [InlineKeyboardButton("➕ Добавить подписку", callback_data="addsub_start")],
         [InlineKeyboardButton("⏰ Напоминания", callback_data="reminders_menu")],
         [InlineKeyboardButton("📖 Как отменить", callback_data="instructions_menu")],
+        [InlineKeyboardButton("🌍 Часовой пояс", callback_data="tz_menu")],
         [InlineKeyboardButton("💎 Премиум", callback_data="premium_menu")],
     ])
 
 def back_keyboard():
     return InlineKeyboardMarkup([[InlineKeyboardButton("◀️ В главное меню", callback_data="back")]])
+
+def tz_menu_keyboard():
+    rows = []
+    for tz_name, label in TZ_PRESETS.items():
+        rows.append([InlineKeyboardButton(label, callback_data=f"tz_set:{tz_name}")])
+    rows.append([InlineKeyboardButton("◀️ В главное меню", callback_data="back")])
+    return InlineKeyboardMarkup(rows)
 
 def instructions_menu_keyboard():
     rows = []
@@ -448,6 +509,8 @@ def build_main_menu(user_id):
     subs = db_get_subs(user_id)
     is_pro = db_is_pro(user_id)
     status = "💎 <b>Премиум активен</b>" if is_pro else "🆓 Бесплатный тариф"
+    tz_name = db_get_tz(user_id)
+    tz_label = TZ_PRESETS.get(tz_name, tz_name)
 
     if subs:
         total_monthly = sum(monthly_cost(sub[3], sub[4]) for sub in subs)
@@ -462,7 +525,8 @@ def build_main_menu(user_id):
         "👋 <b>Умник — помощник по подпискам</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"{summary}\n"
-        f"Статус: {status}\n\n"
+        f"Статус: {status}\n"
+        f"🌍 Часовой пояс: <b>{tz_label}</b>\n\n"
         "Выберите действие:"
     )
 
@@ -482,7 +546,7 @@ def build_subs_summary(user_id):
     ]
     monthly_total = 0.0
     keyboard = []
-    today = date.today()
+    today = get_user_today(user_id)
 
     for sub in subs:
         sub_id, service_key, name, cost, cycle_days, next_date_str = sub
@@ -521,7 +585,7 @@ def build_analytics(user_id):
     if not subs:
         return "📭 Нет подписок для анализа. Сначала добавьте хотя бы одну.", None
 
-    today = date.today()
+    today = get_user_today(user_id)
     by_cat = {}
     total_monthly = 0.0
     max_sub = None
@@ -599,7 +663,6 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def check_billing(context: ContextTypes.DEFAULT_TYPE, force_all=False, only_user_id=None):
-    today = date.today()
     subs = db_get_all_subs()
     for sub in subs:
         sub_id, user_id, service_key, name, cost, cycle_days, next_date_str = sub
@@ -610,6 +673,7 @@ async def check_billing(context: ContextTypes.DEFAULT_TYPE, force_all=False, onl
         except Exception:
             continue
 
+        today = get_user_today(user_id)
         days_left = (next_date - today).days
         is_pro = db_is_pro(user_id)
         allowed_days = (3, 1, 0) if is_pro else (1,)
@@ -682,7 +746,6 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db_register_user(update.effective_user)
     user_id = update.effective_user.id
 
-    # Если админов ещё нет и ADMIN_IDS пуст — делаем первого отправителя админом
     if not db_is_admin(user_id):
         if db_admins_count() == 0 and not ADMIN_IDS:
             db_add_admin(user_id)
@@ -880,7 +943,8 @@ async def adm_show_users(query, context):
         else:
             status = "🆓 free"
         subs_count = db_get_subs_count(uid)
-        lines.append(f"• <code>{uid}</code> — {uname} | {status} | подписок: {subs_count}")
+        tz_label = TZ_PRESETS.get(db_get_tz(uid), db_get_tz(uid))
+        lines.append(f"• <code>{uid}</code> — {uname} | {status} | подписок: {subs_count} | {tz_label}")
         keyboard.append([InlineKeyboardButton(
             f"👤 Открыть {uid}",
             callback_data=f"adm_user:{uid}",
@@ -914,11 +978,14 @@ async def adm_show_user_card(query, context, uid):
         status = "🆓 Бесплатный тариф"
 
     subs_monthly = sum(monthly_cost(s[3], s[4]) for s in subs)
+    tz_name = db_get_tz(uid)
+    tz_label = TZ_PRESETS.get(tz_name, tz_name)
     text = (
         f"👤 <b>Пользователь {uid}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"Имя: <b>{uname}</b>\n"
         f"Статус: {status}\n"
+        f"🌍 Часовой пояс: <b>{tz_label}</b>\n"
         f"Подписок в трекере: <b>{len(subs)}</b>\n"
         f"Расходы: <b>~{subs_monthly:.0f} ₽/мес</b>"
     )
@@ -1055,6 +1122,33 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ]),
             )
             return
+
+    # --- Часовой пояс ---
+    if data == "tz_menu":
+        current_tz = db_get_tz(user_id)
+        await query.edit_message_text(
+            "🌍 <b>Выберите ваш часовой пояс</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"Сейчас выбран: <b>{TZ_PRESETS.get(current_tz, current_tz)}</b>\n\n"
+            "Напоминания будут приходить в 10:00 по выбранному времени.",
+            parse_mode="HTML",
+            reply_markup=tz_menu_keyboard(),
+        )
+        return
+
+    if data.startswith("tz_set:"):
+        tz_name = data.split(":", 1)[1]
+        if tz_name not in TZ_PRESETS:
+            await query.edit_message_text("Неизвестный часовой пояс.")
+            return
+        db_set_tz(user_id, tz_name)
+        await query.edit_message_text(
+            f"✅ Часовой пояс установлен: <b>{TZ_PRESETS[tz_name]}</b>\n\n"
+            "Теперь все напоминания и даты списаний считаются по вашему местному времени.",
+            parse_mode="HTML",
+            reply_markup=back_keyboard(),
+        )
+        return
 
     # --- Обычные кнопки ---
     if data == "back":
@@ -1283,8 +1377,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=upsell_keyboard(),
             )
             return
+        tz_label = TZ_PRESETS.get(db_get_tz(user_id), db_get_tz(user_id))
         await query.edit_message_text(
-            f"Когда напомнить про <b>{INSTRUCTIONS[service]['name']}</b>?",
+            f"Когда напомнить про <b>{INSTRUCTIONS[service]['name']}</b>?\n"
+            f"🌍 Ваш пояс: {tz_label}",
             parse_mode="HTML",
             reply_markup=remind_time_keyboard(service),
         )
@@ -1293,18 +1389,30 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("remindset:"):
         _, service, days_str = data.split(":")
         days = int(days_str)
+        tz = get_user_tz(user_id)
+        now_local = datetime.now(tz)
+        target_date = now_local.date() + timedelta(days=days)
+        reminder_dt_local = datetime(
+            target_date.year, target_date.month, target_date.day,
+            10, 0, tzinfo=tz
+        )
+        if reminder_dt_local <= now_local:
+            reminder_dt_local = now_local + timedelta(days=days)
+        delta = reminder_dt_local - now_local
+
         job_name = f"remind_{user_id}_{service}"
         for old in context.job_queue.get_jobs_by_name(job_name):
             old.schedule_removal()
         context.job_queue.run_once(
             send_reminder,
-            when=timedelta(days=days),
+            when=delta,
             data={"service": service, "user_id": user_id},
             chat_id=query.message.chat_id,
             name=job_name,
         )
         await query.edit_message_text(
-            f"✅ Хорошо! Напомню про <b>{INSTRUCTIONS[service]['name']}</b> через {days} дн.\n\n"
+            f"✅ Хорошо! Напомню про <b>{INSTRUCTIONS[service]['name']}</b> "
+            f"{reminder_dt_local.strftime('%d.%m.%Y в 10:00')}.\n\n"
             "Список напоминаний — /myreminders",
             parse_mode="HTML",
             reply_markup=back_keyboard(),
@@ -1314,11 +1422,12 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("remindcustom:"):
         service = data.split(":", 1)[1]
         context.user_data["awaiting_date"] = {"service": service}
+        tz_label = TZ_PRESETS.get(db_get_tz(user_id), db_get_tz(user_id))
         await query.edit_message_text(
             f"📅 Введите дату для напоминания про <b>{INSTRUCTIONS[service]['name']}</b>.\n\n"
             "Формат: <code>ДД.ММ.ГГГГ</code>\n"
             "Пример: <code>15.03.2026</code>\n\n"
-            "Напоминание придёт в 10:00 указанного дня.\n"
+            f"Напоминание придёт в 10:00 по вашему времени ({tz_label}).\n"
             "Для отмены введите /cancel.",
             parse_mode="HTML",
         )
@@ -1419,7 +1528,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parsed = None
         for fmt in ("%d.%m.%Y", "%d.%m.%y", "%d/%m/%Y"):
             try:
-                parsed = datetime.strptime(text, fmt)
+                parsed = datetime.strptime(text, fmt).date()
                 break
             except ValueError:
                 continue
@@ -1430,16 +1539,22 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML",
             )
             return
-        now = datetime.now()
-        reminder_dt = parsed.replace(hour=10, minute=0, second=0, microsecond=0)
-        if reminder_dt <= now:
-            if parsed.date() == now.date():
-                reminder_dt = now + timedelta(hours=1)
+
+        tz = get_user_tz(user_id)
+        now_local = datetime.now(tz)
+        reminder_dt_local = datetime(
+            parsed.year, parsed.month, parsed.day,
+            10, 0, tzinfo=tz
+        )
+        if reminder_dt_local <= now_local:
+            if parsed == now_local.date():
+                reminder_dt_local = now_local + timedelta(hours=1)
             else:
                 await update.message.reply_text("❌ Эта дата уже прошла. Введите будущую дату или /cancel.")
                 return
+
         service = awaiting["service"]
-        delta = reminder_dt - now
+        delta = reminder_dt_local - now_local
         job_name = f"remind_{user_id}_{service}"
         for old in context.job_queue.get_jobs_by_name(job_name):
             old.schedule_removal()
@@ -1452,7 +1567,8 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         context.user_data.pop("awaiting_date", None)
         await update.message.reply_text(
-            f"✅ Напомню про <b>{INSTRUCTIONS[service]['name']}</b> {reminder_dt.strftime('%d.%m.%Y в %H:%M')}.\n\n"
+            f"✅ Напомню про <b>{INSTRUCTIONS[service]['name']}</b> "
+            f"{reminder_dt_local.strftime('%d.%m.%Y в %H:%M')}.\n\n"
             "Список напоминаний — /myreminders",
             parse_mode="HTML",
             reply_markup=back_keyboard(),
@@ -1525,7 +1641,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML",
             )
             return
-        today = date.today()
+        today = get_user_today(user_id)
         if parsed < today:
             await update.message.reply_text("❌ Дата уже прошла. Введите сегодняшнюю или будущую дату.")
             return
