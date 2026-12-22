@@ -1,22 +1,47 @@
 import os
+import io
+import csv
+import sqlite3
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date, time, timezone
 from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    LabeledPrice, InputFile
+)
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, filters, ContextTypes
+    MessageHandler, PreCheckoutQueryHandler, filters, ContextTypes
 )
 
-# --- Токен бота ---
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "ВСТАВЬТЕ_СЮДА_ВАШ_ТОКЕН")
+DB_PATH = "subscriptions.db"
+
+# --- Лимиты бесплатной версии ---
+FREE_MAX_SUBS = 3
+FREE_MAX_REMINDERS = 1
+
+# --- Цены в Telegram Stars (XTR) ---
+PRICE_MONTH_STARS = 100
+PRICE_YEAR_STARS = 800
+
+# --- Категории для аналитики ---
+CATEGORIES = {
+    "yandex_plus": "🎬 Кино и медиа",
+    "kinopoisk": "🎬 Кино и медиа",
+    "ivi": "🎬 Кино и медиа",
+    "okko": "🎬 Кино и медиа",
+    "wink": "🎬 Кино и медиа",
+    "sberprime": "💳 Банковские сервисы",
+}
 
 # --- Инструкции ---
 INSTRUCTIONS = {
     "yandex_plus": {
         "name": "Яндекс Плюс",
         "text": (
-            "📌 <b>Яндекс Плюс</b>\n\n"
+            "📌 <b>Яндекс Плюс</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
             "1. Зайдите на сайт plus.yandex.ru и авторизуйтесь.\n"
             "2. Нажмите «Меню» → «Управление Плюсом».\n"
             "3. Найдите активную подписку и нажмите «Отключить».\n"
@@ -27,7 +52,8 @@ INSTRUCTIONS = {
     "kinopoisk": {
         "name": "Кинопоиск",
         "text": (
-            "📌 <b>Кинопоиск</b>\n\n"
+            "📌 <b>Кинопоиск</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
             "1. Войдите в личный профиль на сайте Кинопоиска.\n"
             "2. Перейдите в «Настройки» → «Управление подпиской».\n"
             "3. Найдите свою подписку и нажмите «Отключить опцию».\n\n"
@@ -37,7 +63,8 @@ INSTRUCTIONS = {
     "ivi": {
         "name": "Иви (ivi)",
         "text": (
-            "📌 <b>Иви</b>\n\n"
+            "📌 <b>Иви</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
             "1. Откройте приложение Иви или зайдите в личный кабинет.\n"
             "2. Перейдите в раздел «Профиль» → «Подписки».\n"
             "3. Нажмите «Все подписки» → «Управлять».\n"
@@ -48,7 +75,8 @@ INSTRUCTIONS = {
     "okko": {
         "name": "Okko",
         "text": (
-            "📌 <b>Okko</b>\n\n"
+            "📌 <b>Okko</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
             "1. Зайдите в личный кабинет Okko через браузер.\n"
             "2. Найдите раздел «Мои подписки».\n"
             "3. Отключите автопродление.\n\n"
@@ -58,7 +86,8 @@ INSTRUCTIONS = {
     "wink": {
         "name": "Wink",
         "text": (
-            "📌 <b>Wink</b>\n\n"
+            "📌 <b>Wink</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
             "1. Зайдите в личный кабинет Wink через браузер.\n"
             "2. Найдите раздел «Подписки» или «Аккаунт».\n"
             "3. Отключите автопродление.\n\n"
@@ -68,7 +97,8 @@ INSTRUCTIONS = {
     "sberprime": {
         "name": "СберПрайм",
         "text": (
-            "📌 <b>СберПрайм</b>\n\n"
+            "📌 <b>СберПрайм</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
             "1. Откройте приложение «Сбербанк Онлайн».\n"
             "2. Перейдите в «Сервисы» → «Подписки».\n"
             "3. Выберите «Отключить после окончания пробного периода» или «Не продлевать».\n\n"
@@ -77,7 +107,127 @@ INSTRUCTIONS = {
     },
 }
 
-# --- Flask-заглушка для Render ---
+# --- Утилиты ---
+def now_naive():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+def monthly_cost(cost, cycle_days):
+    if cycle_days == 30:
+        return cost
+    if cycle_days == 365:
+        return cost / 12
+    return cost * (30 / cycle_days)
+
+def guess_category(service_key, name):
+    if service_key and service_key in CATEGORIES:
+        return CATEGORIES[service_key]
+    n = name.lower()
+    if any(w in n for w in ("кино", "ivi", "okko", "wink", "плюс", "видео", "netflix")):
+        return "🎬 Кино и медиа"
+    if any(w in n for w in ("музык", "spotify", "apple music", "яндекс музыка")):
+        return "🎵 Музыка"
+    if any(w in n for w in ("облак", "диск", "drive", "dropbox")):
+        return "☁️ Облако и хранение"
+    if any(w in n for w in ("доставк", "еда", "самокат", "такси")):
+        return "🚕 Доставка и транспорт"
+    return "📦 Другое"
+
+# --- SQLite ---
+def db_init():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS subs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            service_key TEXT,
+            name TEXT NOT NULL,
+            cost REAL NOT NULL,
+            cycle_days INTEGER NOT NULL,
+            next_date TEXT NOT NULL,
+            created_at TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            pro_until TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def db_get_pro_until(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT pro_until FROM users WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    if row and row[0]:
+        return datetime.fromisoformat(row[0])
+    return None
+
+def db_is_pro(user_id):
+    until = db_get_pro_until(user_id)
+    return until is not None and until > now_naive()
+
+def db_set_pro(user_id, until_dt):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO users (user_id, pro_until) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET pro_until = excluded.pro_until",
+        (user_id, until_dt.isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+def db_add_sub(user_id, service_key, name, cost, cycle_days, next_date_iso):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO subs (user_id, service_key, name, cost, cycle_days, next_date, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (user_id, service_key, name, cost, cycle_days, next_date_iso, now_naive().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+def db_get_subs(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, service_key, name, cost, cycle_days, next_date FROM subs "
+        "WHERE user_id = ? ORDER BY next_date",
+        (user_id,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def db_get_all_subs():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT id, user_id, service_key, name, cost, cycle_days, next_date FROM subs")
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def db_delete_sub(sub_id, user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM subs WHERE id = ? AND user_id = ?", (sub_id, user_id))
+    conn.commit()
+    conn.close()
+
+def db_update_next_date(sub_id, next_date_iso):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("UPDATE subs SET next_date = ? WHERE id = ?", (next_date_iso, sub_id))
+    conn.commit()
+    conn.close()
+
+# --- Flask ---
 app = Flask(__name__)
 
 @app.route("/")
@@ -91,21 +241,28 @@ def run_flask():
 # --- Клавиатуры ---
 def main_menu_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Яндекс Плюс", callback_data="yandex_plus")],
-        [InlineKeyboardButton("Кинопоиск", callback_data="kinopoisk")],
-        [InlineKeyboardButton("Иви", callback_data="ivi")],
-        [InlineKeyboardButton("Okko", callback_data="okko")],
-        [InlineKeyboardButton("Wink", callback_data="wink")],
-        [InlineKeyboardButton("СберПрайм", callback_data="sberprime")],
+        [InlineKeyboardButton("📊 Мои расходы", callback_data="tracker")],
+        [InlineKeyboardButton("➕ Добавить подписку", callback_data="addsub_start")],
+        [InlineKeyboardButton("⏰ Напоминания", callback_data="reminders_menu")],
+        [InlineKeyboardButton("📖 Как отменить", callback_data="instructions_menu")],
+        [InlineKeyboardButton("💎 Премиум", callback_data="premium_menu")],
     ])
 
 def back_keyboard():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад к списку", callback_data="back")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("◀️ В главное меню", callback_data="back")]])
+
+def instructions_menu_keyboard():
+    rows = []
+    for key, val in INSTRUCTIONS.items():
+        rows.append([InlineKeyboardButton(val["name"], callback_data=f"open:{key}")])
+    rows.append([InlineKeyboardButton("◀️ В главное меню", callback_data="back")])
+    return InlineKeyboardMarkup(rows)
 
 def instruction_keyboard(service):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("⏰ Напомнить мне", callback_data=f"remind:{service}")],
-        [InlineKeyboardButton("◀️ Назад к списку", callback_data="back")],
+        [InlineKeyboardButton("◀️ К списку сервисов", callback_data="instructions_menu")],
+        [InlineKeyboardButton("🏠 В главное меню", callback_data="back")],
     ])
 
 def remind_time_keyboard(service):
@@ -118,13 +275,179 @@ def remind_time_keyboard(service):
         [InlineKeyboardButton("◀️ Назад", callback_data=f"open:{service}")],
     ])
 
-# --- Отправка напоминания ---
+def addsub_preset_keyboard():
+    rows = [[InlineKeyboardButton("✏️ Другой сервис", callback_data="addsub_custom")]]
+    for key, val in INSTRUCTIONS.items():
+        rows.append([InlineKeyboardButton(val["name"], callback_data=f"addsub_preset:{key}")])
+    rows.append([InlineKeyboardButton("◀️ Отмена", callback_data="back")])
+    return InlineKeyboardMarkup(rows)
+
+def addsub_cycle_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Ежемесячно (30 дней)", callback_data="addsub_cycle:30")],
+        [InlineKeyboardButton("Ежегодно (365 дней)", callback_data="addsub_cycle:365")],
+        [InlineKeyboardButton("✏️ Своё кол-во дней", callback_data="addsub_cycle_custom")],
+        [InlineKeyboardButton("◀️ Отмена", callback_data="back")],
+    ])
+
+def premium_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"⭐ 30 дней — {PRICE_MONTH_STARS} Stars", callback_data="buy:month")],
+        [InlineKeyboardButton(f"⭐ 365 дней — {PRICE_YEAR_STARS} Stars", callback_data="buy:year")],
+        [InlineKeyboardButton("◀️ В главное меню", callback_data="back")],
+    ])
+
+def upsell_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💎 Оформить Премиум", callback_data="premium_menu")],
+        [InlineKeyboardButton("◀️ В главное меню", callback_data="back")],
+    ])
+
+# --- Тексты / Сводки ---
+def build_main_menu(user_id):
+    subs = db_get_subs(user_id)
+    is_pro = db_is_pro(user_id)
+    status = "💎 <b>Премиум активен</b>" if is_pro else "🆓 Бесплатный тариф"
+
+    if subs:
+        total_monthly = sum(monthly_cost(sub[3], sub[4]) for sub in subs)
+        summary = (
+            f"📊 Подписок в трекере: <b>{len(subs)}</b>\n"
+            f"💰 Расходы: <b>~{total_monthly:.0f} ₽/мес</b> (~{total_monthly * 12:.0f} ₽/год)"
+        )
+    else:
+        summary = "📊 В трекере пока нет подписок."
+
+    return (
+        "👋 <b>Умник — помощник по подпискам</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"{summary}\n"
+        f"Статус: {status}\n\n"
+        "Выберите действие:"
+    )
+
+def build_subs_summary(user_id):
+    subs = db_get_subs(user_id)
+    if not subs:
+        return (
+            "📭 <b>В трекере пока нет подписок.</b>\n\n"
+            "Нажмите «➕ Добавить подписку», чтобы начать учитывать расходы.",
+            [[InlineKeyboardButton("➕ Добавить подписку", callback_data="addsub_start")]],
+            0.0,
+        )
+
+    lines = [
+        "📊 <b>Ваши подписки</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    monthly_total = 0.0
+    keyboard = []
+    today = date.today()
+
+    for sub in subs:
+        sub_id, service_key, name, cost, cycle_days, next_date_str = sub
+        next_date = date.fromisoformat(next_date_str)
+        days_left = (next_date - today).days
+        monthly = monthly_cost(cost, cycle_days)
+        if cycle_days == 30:
+            cycle_text = "мес"
+        elif cycle_days == 365:
+            cycle_text = "год"
+        else:
+            cycle_text = f"{cycle_days} дн"
+
+        monthly_total += monthly
+        lines.append(
+            f"• <b>{name}</b> — {cost:.0f} ₽/{cycle_text}\n"
+            f"  📅 {next_date.strftime('%d.%m.%Y')} (через {days_left} дн.)"
+        )
+        keyboard.append([InlineKeyboardButton(
+            f"❌ Удалить «{name}»",
+            callback_data=f"delsub:{sub_id}",
+        )])
+
+    yearly_total = monthly_total * 12
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(f"💰 <b>В месяц:</b> ~{monthly_total:.0f} ₽")
+    lines.append(f"💰 <b>В год:</b> ~{yearly_total:.0f} ₽")
+
+    keyboard.append([InlineKeyboardButton("📈 Расширенная аналитика", callback_data="analytics")])
+    keyboard.append([InlineKeyboardButton("➕ Добавить подписку", callback_data="addsub_start")])
+    keyboard.append([InlineKeyboardButton("🏠 В главное меню", callback_data="back")])
+    return "\n".join(lines), keyboard, monthly_total
+
+def build_analytics(user_id):
+    subs = db_get_subs(user_id)
+    if not subs:
+        return "📭 Нет подписок для анализа. Сначала добавьте хотя бы одну.", None
+
+    today = date.today()
+    by_cat = {}
+    total_monthly = 0.0
+    max_sub = None
+    cycle_monthly = 0.0
+    cycle_yearly = 0.0
+    next_30_days = 0.0
+    media_count = 0
+
+    for sub_id, service_key, name, cost, cycle_days, next_date_str in subs:
+        m = monthly_cost(cost, cycle_days)
+        total_monthly += m
+        cat = guess_category(service_key, name)
+        by_cat[cat] = by_cat.get(cat, 0.0) + m
+        if "Кино" in cat:
+            media_count += 1
+        if max_sub is None or m > max_sub[1]:
+            max_sub = (name, m)
+        if cycle_days == 30:
+            cycle_monthly += m
+        elif cycle_days == 365:
+            cycle_yearly += m
+
+        next_date = date.fromisoformat(next_date_str)
+        d = next_date
+        while d <= today + timedelta(days=30):
+            next_30_days += cost
+            d += timedelta(days=cycle_days)
+
+    avg = total_monthly / len(subs) if subs else 0
+
+    lines = [
+        "📈 <b>Расширенная аналитика</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"📅 Прогноз списаний на 30 дней: <b>~{next_30_days:.0f} ₽</b>",
+        f"📊 Средний чек: <b>~{avg:.0f} ₽/мес</b>",
+    ]
+    if max_sub:
+        lines.append(f"💸 Самая дорогая: <b>{max_sub[0]}</b> (~{max_sub[1]:.0f} ₽/мес)")
+
+    lines.append("\n<b>По категориям:</b>")
+    for cat, val in sorted(by_cat.items(), key=lambda x: -x[1]):
+        pct = (val / total_monthly * 100) if total_monthly else 0
+        lines.append(f"• {cat}: {val:.0f} ₽ ({pct:.0f}%)")
+
+    lines.append("\n<b>По типу оплаты:</b>")
+    lines.append(f"• Ежемесячные: {cycle_monthly:.0f} ₽/мес")
+    lines.append(f"• Годовые: {cycle_yearly:.0f} ₽/мес (в пересчёте)")
+
+    if media_count >= 2:
+        lines.append(f"\n⚠️ У вас <b>{media_count}</b> видеосервиса. Возможно, один можно отключить.")
+
+    lines.append("\n━━━━━━━━━━━━━━━━━━━━")
+    lines.append(f"💰 Всего: <b>~{total_monthly:.0f} ₽/мес</b> (~{total_monthly * 12:.0f} ₽/год)")
+
+    kb = [[InlineKeyboardButton("📤 Экспорт в CSV", callback_data="export_csv")]]
+    kb.append([InlineKeyboardButton("🏠 В главное меню", callback_data="back")])
+    return "\n".join(lines), InlineKeyboardMarkup(kb)
+
+# --- Напоминания и списания ---
 async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
     service = job.data["service"]
     name = INSTRUCTIONS[service]["name"]
     text = (
-        f"⏰ <b>Напоминание!</b>\n\n"
+        "⏰ <b>Напоминание!</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
         f"Вы хотели отменить подписку на <b>{name}</b>.\n\n"
         + INSTRUCTIONS[service]["text"]
     )
@@ -135,12 +458,83 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
         reply_markup=instruction_keyboard(service),
     )
 
+async def check_billing(context: ContextTypes.DEFAULT_TYPE, force_all=False, only_user_id=None):
+    today = date.today()
+    subs = db_get_all_subs()
+    for sub in subs:
+        sub_id, user_id, service_key, name, cost, cycle_days, next_date_str = sub
+        if only_user_id and user_id != only_user_id:
+            continue
+        try:
+            next_date = date.fromisoformat(next_date_str)
+        except Exception:
+            continue
+
+        days_left = (next_date - today).days
+        is_pro = db_is_pro(user_id)
+        allowed_days = (3, 1, 0) if is_pro else (1,)
+
+        if force_all or days_left in allowed_days:
+            if force_all:
+                when_text = f"(тест) дата списания: {next_date.strftime('%d.%m.%Y')}"
+            elif days_left == 0:
+                when_text = "сегодня"
+            elif days_left == 1:
+                when_text = "завтра"
+            else:
+                when_text = f"через {days_left} дня"
+
+            text = (
+                "⚠️ <b>Предупреждение о списании!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"Сервис: <b>{name}</b>\n"
+                f"Сумма: <b>{cost:.0f} ₽</b>\n"
+                f"Списание: <b>{when_text}</b> ({next_date.strftime('%d.%m.%Y')})\n\n"
+                "Если не планируете продлевать — самое время отменить подписку."
+            )
+            kb = []
+            if service_key and service_key in INSTRUCTIONS:
+                kb.append([InlineKeyboardButton("📖 Как отменить", callback_data=f"open:{service_key}")])
+            kb.append([InlineKeyboardButton("📊 Мои расходы", callback_data="tracker")])
+            if not is_pro:
+                kb.append([InlineKeyboardButton("💎 Больше предупреждений в Премиуме", callback_data="premium_menu")])
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(kb),
+                )
+            except Exception:
+                pass
+
+        if days_left <= 0:
+            new_date = next_date
+            while new_date <= today:
+                new_date += timedelta(days=cycle_days)
+            db_update_next_date(sub_id, new_date.isoformat())
+
+async def daily_billing_job(context: ContextTypes.DEFAULT_TYPE):
+    await check_billing(context)
+
 # --- Команды ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("state", None)
     context.user_data.pop("awaiting_date", None)
+    user_id = update.effective_user.id
     await update.message.reply_text(
-        "Привет! Я помогу отменить подписку. Выберите сервис:",
+        build_main_menu(user_id),
+        parse_mode="HTML",
         reply_markup=main_menu_keyboard(),
+    )
+
+async def mysubs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    text, kb, _ = build_subs_summary(user_id)
+    await update.message.reply_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(kb),
     )
 
 async def myreminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -151,13 +545,17 @@ async def myreminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     if not jobs:
         await update.message.reply_text(
-            "📭 У вас нет активных напоминаний.\n\n"
-            "Выберите сервис и нажмите «Напомнить мне».",
+            "📭 <b>У вас нет активных напоминаний.</b>\n\n"
+            "Откройте «📖 Как отменить» → выберите сервис → «⏰ Напомнить мне».",
+            parse_mode="HTML",
             reply_markup=back_keyboard(),
         )
         return
 
-    lines = ["📋 <b>Ваши активные напоминания:</b>\n"]
+    lines = [
+        "📋 <b>Ваши активные напоминания</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
     keyboard = []
     for job in jobs:
         service = job.data["service"]
@@ -169,7 +567,7 @@ async def myreminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"❌ Отменить «{name}»",
             callback_data=f"cancel:{service}",
         )])
-    keyboard.append([InlineKeyboardButton("◀️ Назад к списку", callback_data="back")])
+    keyboard.append([InlineKeyboardButton("🏠 В главное меню", callback_data="back")])
 
     await update.message.reply_text(
         "\n".join(lines),
@@ -177,21 +575,282 @@ async def myreminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
+async def checkbilling_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await check_billing(context, force_all=True, only_user_id=update.effective_user.id)
+    await update.message.reply_text("🔔 Тестовая проверка списаний выполнена.")
+
 async def cancel_await(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("state", None)
     context.user_data.pop("awaiting_date", None)
     await update.message.reply_text("Отменено.", reply_markup=back_keyboard())
+
+# --- Платежи ---
+async def send_star_invoice(chat_id, context, plan):
+    if plan == "month":
+        title = "Премиум на 30 дней"
+        desc = "Безлимитные подписки и напоминания, ранние предупреждения и аналитика."
+        amount = PRICE_MONTH_STARS
+        payload = "pro_month"
+    else:
+        title = "Премиум на 365 дней"
+        desc = "Год без ограничений: все подписки, напоминания, предупреждения и аналитика."
+        amount = PRICE_YEAR_STARS
+        payload = "pro_year"
+
+    await context.bot.send_invoice(
+        chat_id=chat_id,
+        title=title,
+        description=desc,
+        payload=payload,
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label=title, amount=amount)],
+    )
+
+async def precheckout_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.pre_checkout_query.answer(ok=True)
+
+async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    payment = update.message.successful_payment
+    payload = payment.invoice_payload
+    user_id = update.effective_user.id
+
+    days = 30 if payload == "pro_month" else 365
+    current = db_get_pro_until(user_id)
+    base = current if current and current > now_naive() else now_naive()
+    new_until = base + timedelta(days=days)
+    db_set_pro(user_id, new_until)
+
+    await update.message.reply_text(
+        "🎉 <b>Оплата прошла успешно!</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"Премиум активен до <b>{new_until.strftime('%d.%m.%Y')}</b>.\n\n"
+        "Теперь вам доступны безлимитные подписки, напоминания и аналитика.",
+        parse_mode="HTML",
+        reply_markup=back_keyboard(),
+    )
+
+# --- Экспорт CSV ---
+async def export_csv(query, context, user_id):
+    subs = db_get_subs(user_id)
+    if not subs:
+        await query.edit_message_text("Нет данных для экспорта.", reply_markup=back_keyboard())
+        return
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Сервис", "Стоимость", "Период (дней)", "Следующее списание"])
+    for _, _, name, cost, cycle_days, next_date_str in subs:
+        writer.writerow([name, f"{cost:.0f}", cycle_days, next_date_str])
+    data = buf.getvalue().encode("utf-8-sig")
+    file = InputFile(data, filename="subscriptions.csv")
+    await context.bot.send_document(chat_id=query.message.chat_id, document=file)
+    await query.edit_message_text(
+        "📤 Файл с вашими подписками отправлен выше.",
+        reply_markup=back_keyboard(),
+    )
 
 # --- Обработчик кнопок ---
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
-
-    # Любая кнопка сбрасывает ожидание ввода даты
     context.user_data.pop("awaiting_date", None)
+    user_id = query.from_user.id
 
     if data == "back":
-        await query.edit_message_text("Выберите сервис:", reply_markup=main_menu_keyboard())
+        context.user_data.pop("state", None)
+        await query.edit_message_text(
+            build_main_menu(user_id),
+            parse_mode="HTML",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+
+    if data == "instructions_menu":
+        await query.edit_message_text(
+            "📖 <b>Как отменить подписку</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Выберите сервис:",
+            parse_mode="HTML",
+            reply_markup=instructions_menu_keyboard(),
+        )
+        return
+
+    if data == "reminders_menu":
+        jobs = [
+            j for j in context.job_queue.jobs()
+            if j.data and j.data.get("user_id") == user_id
+        ]
+        if not jobs:
+            await query.edit_message_text(
+                "📭 <b>У вас нет активных напоминаний.</b>\n\n"
+                "Откройте «📖 Как отменить» → выберите сервис → «⏰ Напомнить мне».",
+                parse_mode="HTML",
+                reply_markup=back_keyboard(),
+            )
+            return
+        lines = [
+            "📋 <b>Ваши активные напоминания</b>",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+        keyboard = []
+        for job in jobs:
+            service = job.data["service"]
+            name = INSTRUCTIONS[service]["name"]
+            when = getattr(job, "next_t", None)
+            when_str = when.strftime("%d.%m.%Y в %H:%M") if when else "скоро"
+            lines.append(f"• <b>{name}</b> — {when_str}")
+            keyboard.append([InlineKeyboardButton(
+                f"❌ Отменить «{name}»",
+                callback_data=f"cancel:{service}",
+            )])
+        keyboard.append([InlineKeyboardButton("🏠 В главное меню", callback_data="back")])
+        await query.edit_message_text(
+            "\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        return
+
+    if data == "tracker":
+        text, kb, _ = build_subs_summary(user_id)
+        await query.edit_message_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if data == "analytics":
+        if not db_is_pro(user_id):
+            await query.edit_message_text(
+                "🔒 <b>Расширенная аналитика доступна в Премиуме</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Оформите Премиум, чтобы видеть разбивку по категориям, прогноз списаний на 30 дней, поиск дублей и экспорт в CSV.",
+                parse_mode="HTML",
+                reply_markup=upsell_keyboard(),
+            )
+            return
+        text, kb = build_analytics(user_id)
+        await query.edit_message_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=kb if kb else back_keyboard(),
+        )
+        return
+
+    if data == "export_csv":
+        if not db_is_pro(user_id):
+            await query.answer("Экспорт доступен только в Премиуме", show_alert=True)
+            return
+        await export_csv(query, context, user_id)
+        return
+
+    if data == "premium_menu":
+        is_pro = db_is_pro(user_id)
+        until = db_get_pro_until(user_id)
+        status = (
+            f"💎 Премиум активен до <b>{until.strftime('%d.%m.%Y')}</b>"
+            if is_pro and until else
+            "🆓 У вас бесплатный тариф"
+        )
+        text = (
+            "💎 <b>Премиум-подписка Умник</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"{status}\n\n"
+            "Что даёт Премиум:\n"
+            "• ♾ Безлимитные подписки в трекере\n"
+            "• ♾ Безлимитные напоминания\n"
+            "• ⚠️ Предупреждения о списаниях за 3 дня, 1 день и в день оплаты\n"
+            "• 📈 Расширенная аналитика и экспорт CSV\n\n"
+            f"Стоимость: {PRICE_MONTH_STARS} Stars / 30 дней или {PRICE_YEAR_STARS} Stars / год.\n"
+            "Оплата проходит прямо в Telegram."
+        )
+        await query.edit_message_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=premium_keyboard(),
+        )
+        return
+
+    if data.startswith("buy:"):
+        plan = data.split(":", 1)[1]
+        await send_star_invoice(query.message.chat_id, context, plan)
+        return
+
+    if data == "addsub_start":
+        subs = db_get_subs(user_id)
+        if len(subs) >= FREE_MAX_SUBS and not db_is_pro(user_id):
+            await query.edit_message_text(
+                "🔒 <b>Достигнут лимит бесплатной версии</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"В бесплатном тарифе можно хранить до {FREE_MAX_SUBS} подписок.\n\n"
+                "Оформите Премиум, чтобы добавлять подписки без ограничений.",
+                parse_mode="HTML",
+                reply_markup=upsell_keyboard(),
+            )
+            return
+        context.user_data["state"] = {"type": "addsub_choose"}
+        await query.edit_message_text(
+            "Выберите сервис для добавления в трекер:",
+            reply_markup=addsub_preset_keyboard(),
+        )
+        return
+
+    if data.startswith("addsub_preset:"):
+        key = data.split(":", 1)[1]
+        context.user_data["state"] = {
+            "type": "addsub_cost",
+            "service_key": key,
+            "name": INSTRUCTIONS[key]["name"],
+        }
+        await query.edit_message_text(
+            f"Введите стоимость подписки <b>{INSTRUCTIONS[key]['name']}</b> в рублях.\n"
+            f"Например: <code>399</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    if data == "addsub_custom":
+        context.user_data["state"] = {"type": "addsub_name"}
+        await query.edit_message_text(
+            "Введите название сервиса (например: <code>Netflix</code> или <code>Облако</code>):",
+            parse_mode="HTML",
+        )
+        return
+
+    if data.startswith("addsub_cycle:"):
+        cycle = int(data.split(":", 1)[1])
+        state = context.user_data.get("state")
+        if state:
+            state["cycle_days"] = cycle
+            state["type"] = "addsub_date"
+            await query.edit_message_text(
+                "Введите дату <b>следующего списания</b> в формате <code>ДД.ММ.ГГГГ</code>.\n"
+                "Пример: <code>15.03.2026</code>",
+                parse_mode="HTML",
+            )
+        return
+
+    if data == "addsub_cycle_custom":
+        state = context.user_data.get("state")
+        if state:
+            state["type"] = "addsub_cycle_custom"
+        await query.edit_message_text(
+            "Введите период списания в днях (например, <code>90</code>):",
+            parse_mode="HTML",
+        )
+        return
+
+    if data.startswith("delsub:"):
+        sub_id = int(data.split(":", 1)[1])
+        db_delete_sub(sub_id, user_id)
+        text, kb, _ = build_subs_summary(user_id)
+        await query.edit_message_text(
+            "✅ Подписка удалена.\n\n" + text,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
         return
 
     if data.startswith("open:"):
@@ -203,16 +862,27 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if data in INSTRUCTIONS:
-        await query.edit_message_text(
-            INSTRUCTIONS[data]["text"],
-            parse_mode="HTML",
-            reply_markup=instruction_keyboard(data),
-        )
-        return
-
     if data.startswith("remind:"):
         service = data.split(":", 1)[1]
+        jobs = [
+            j for j in context.job_queue.jobs()
+            if j.data and j.data.get("user_id") == user_id
+        ]
+        existing_services = {j.data.get("service") for j in jobs}
+        if (
+            len(jobs) >= FREE_MAX_REMINDERS
+            and service not in existing_services
+            and not db_is_pro(user_id)
+        ):
+            await query.edit_message_text(
+                "🔒 <b>Достигнут лимит бесплатных напоминаний</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"В бесплатном тарифе можно иметь до {FREE_MAX_REMINDERS} активного напоминания.\n\n"
+                "Оформите Премиум, чтобы ставить напоминания без ограничений.",
+                parse_mode="HTML",
+                reply_markup=upsell_keyboard(),
+            )
+            return
         await query.edit_message_text(
             f"Когда напомнить про <b>{INSTRUCTIONS[service]['name']}</b>?",
             parse_mode="HTML",
@@ -223,7 +893,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("remindset:"):
         _, service, days_str = data.split(":")
         days = int(days_str)
-        user_id = query.from_user.id
         job_name = f"remind_{user_id}_{service}"
         for old in context.job_queue.get_jobs_by_name(job_name):
             old.schedule_removal()
@@ -236,7 +905,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await query.edit_message_text(
             f"✅ Хорошо! Напомню про <b>{INSTRUCTIONS[service]['name']}</b> через {days} дн.\n\n"
-            f"Список напоминаний — /myreminders",
+            "Список напоминаний — /myreminders",
             parse_mode="HTML",
             reply_markup=back_keyboard(),
         )
@@ -247,23 +916,22 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["awaiting_date"] = {"service": service}
         await query.edit_message_text(
             f"📅 Введите дату для напоминания про <b>{INSTRUCTIONS[service]['name']}</b>.\n\n"
-            f"Формат: <code>ДД.ММ.ГГГГ</code>\n"
-            f"Пример: <code>15.03.2026</code>\n\n"
-            f"Напоминание придёт в 10:00 указанного дня.\n"
-            f"Для отмены введите /cancel.",
+            "Формат: <code>ДД.ММ.ГГГГ</code>\n"
+            "Пример: <code>15.03.2026</code>\n\n"
+            "Напоминание придёт в 10:00 указанного дня.\n"
+            "Для отмены введите /cancel.",
             parse_mode="HTML",
         )
         return
 
     if data.startswith("cancel:"):
         service = data.split(":", 1)[1]
-        user_id = query.from_user.id
         job_name = f"remind_{user_id}_{service}"
         for job in context.job_queue.get_jobs_by_name(job_name):
             job.schedule_removal()
         await query.edit_message_text(
             f"✅ Напоминание про <b>{INSTRUCTIONS[service]['name']}</b> отменено.\n\n"
-            f"Список активных напоминаний — /myreminders",
+            "Список активных напоминаний — /myreminders",
             parse_mode="HTML",
             reply_markup=back_keyboard(),
         )
@@ -271,78 +939,173 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.edit_message_text("Не понял команду. Нажмите /start.")
 
-# --- Обработчик текстового ввода даты ---
-async def handle_date_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# --- Ввод текста ---
+async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    user_id = update.effective_user.id
+
     awaiting = context.user_data.get("awaiting_date")
-    if not awaiting:
+    if awaiting:
+        parsed = None
+        for fmt in ("%d.%m.%Y", "%d.%m.%y", "%d/%m/%Y"):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            await update.message.reply_text(
+                "❌ Не могу разобрать дату.\nВведите в формате <code>ДД.ММ.ГГГГ</code>, например: <code>15.03.2026</code>\n"
+                "Или /cancel для отмены.",
+                parse_mode="HTML",
+            )
+            return
+        now = datetime.now()
+        reminder_dt = parsed.replace(hour=10, minute=0, second=0, microsecond=0)
+        if reminder_dt <= now:
+            if parsed.date() == now.date():
+                reminder_dt = now + timedelta(hours=1)
+            else:
+                await update.message.reply_text("❌ Эта дата уже прошла. Введите будущую дату или /cancel.")
+                return
+        service = awaiting["service"]
+        delta = reminder_dt - now
+        job_name = f"remind_{user_id}_{service}"
+        for old in context.job_queue.get_jobs_by_name(job_name):
+            old.schedule_removal()
+        context.job_queue.run_once(
+            send_reminder,
+            when=delta,
+            data={"service": service, "user_id": user_id},
+            chat_id=update.effective_chat.id,
+            name=job_name,
+        )
+        context.user_data.pop("awaiting_date", None)
+        await update.message.reply_text(
+            f"✅ Напомню про <b>{INSTRUCTIONS[service]['name']}</b> {reminder_dt.strftime('%d.%m.%Y в %H:%M')}.\n\n"
+            "Список напоминаний — /myreminders",
+            parse_mode="HTML",
+            reply_markup=back_keyboard(),
+        )
         return
 
-    text = update.message.text.strip()
-    parsed = None
-    for fmt in ("%d.%m.%Y", "%d.%m.%y", "%d/%m/%Y"):
-        try:
-            parsed = datetime.strptime(text, fmt)
-            break
-        except ValueError:
-            continue
+    state = context.user_data.get("state")
+    if not state:
+        return
 
-    if parsed is None:
+    stype = state.get("type")
+
+    if stype == "addsub_name":
+        state["name"] = text[:50]
+        state["service_key"] = None
+        state["type"] = "addsub_cost"
         await update.message.reply_text(
-            "❌ Не могу разобрать дату.\n"
-            "Введите в формате <code>ДД.ММ.ГГГГ</code>, например: <code>15.03.2026</code>\n"
-            "Или введите /cancel для отмены.",
+            f"Введите стоимость подписки <b>{state['name']}</b> в рублях (например: <code>299</code>):",
             parse_mode="HTML",
         )
         return
 
-    now = datetime.now()
-    reminder_dt = parsed.replace(hour=10, minute=0, second=0, microsecond=0)
+    if stype == "addsub_cost":
+        try:
+            cost = float(text.replace(",", ".").replace(" ", ""))
+            if cost <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ Введите число больше нуля, например: <code>399</code>", parse_mode="HTML")
+            return
+        state["cost"] = cost
+        state["type"] = "addsub_cycle"
+        await update.message.reply_text(
+            f"Как часто списывается <b>{cost:.0f} ₽</b> за <b>{state['name']}</b>?\n"
+            "Выберите период:",
+            parse_mode="HTML",
+            reply_markup=addsub_cycle_keyboard(),
+        )
+        return
 
-    if reminder_dt <= now:
-        if parsed.date() == now.date():
-            # Сегодня, но 10:00 уже прошло — напомним через час
-            reminder_dt = now + timedelta(hours=1)
-        else:
+    if stype == "addsub_cycle_custom":
+        try:
+            cycle = int(text)
+            if cycle <= 0 or cycle > 3650:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ Введите целое число дней, например: <code>90</code>", parse_mode="HTML")
+            return
+        state["cycle_days"] = cycle
+        state["type"] = "addsub_date"
+        await update.message.reply_text(
+            "Введите дату <b>следующего списания</b> в формате <code>ДД.ММ.ГГГГ</code>.\n"
+            "Пример: <code>15.03.2026</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    if stype == "addsub_date":
+        parsed = None
+        for fmt in ("%d.%m.%Y", "%d.%m.%y", "%d/%m/%Y"):
+            try:
+                parsed = datetime.strptime(text, fmt).date()
+                break
+            except ValueError:
+                continue
+        if parsed is None:
             await update.message.reply_text(
-                "❌ Эта дата уже прошла. Введите дату в будущем или /cancel.",
+                "❌ Не могу разобрать дату.\nВведите в формате <code>ДД.ММ.ГГГГ</code>, например: <code>15.03.2026</code>",
+                parse_mode="HTML",
             )
             return
+        today = date.today()
+        if parsed < today:
+            await update.message.reply_text("❌ Дата уже прошла. Введите сегодняшнюю или будущую дату.")
+            return
 
-    service = awaiting["service"]
-    user_id = update.effective_user.id
-    delta = reminder_dt - now
+        db_add_sub(
+            user_id=user_id,
+            service_key=state.get("service_key"),
+            name=state["name"],
+            cost=state["cost"],
+            cycle_days=state["cycle_days"],
+            next_date_iso=parsed.isoformat(),
+        )
+        context.user_data.pop("state", None)
 
-    job_name = f"remind_{user_id}_{service}"
-    for old in context.job_queue.get_jobs_by_name(job_name):
-        old.schedule_removal()
-
-    context.job_queue.run_once(
-        send_reminder,
-        when=delta,
-        data={"service": service, "user_id": user_id},
-        chat_id=update.effective_chat.id,
-        name=job_name,
-    )
-
-    context.user_data.pop("awaiting_date", None)
-
-    await update.message.reply_text(
-        f"✅ Напомню про <b>{INSTRUCTIONS[service]['name']}</b> "
-        f"{reminder_dt.strftime('%d.%m.%Y в %H:%M')}.\n\n"
-        f"Список напоминаний — /myreminders",
-        parse_mode="HTML",
-        reply_markup=back_keyboard(),
-    )
+        await update.message.reply_text(
+            f"✅ Подписка <b>{state['name']}</b> добавлена в трекер!\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"💰 Стоимость: {state['cost']:.0f} ₽ / {state['cycle_days']} дн.\n"
+            f"📅 Следующее списание: {parsed.strftime('%d.%m.%Y')}\n\n"
+            "Я предупрежу вас о списании.\n"
+            "Посмотреть расходы — /mysubs",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📊 Мои расходы", callback_data="tracker")],
+                [InlineKeyboardButton("🏠 В главное меню", callback_data="back")],
+            ]),
+        )
+        return
 
 # --- Запуск ---
 def main():
+    db_init()
     threading.Thread(target=run_flask, daemon=True).start()
+
     application = Application.builder().token(TOKEN).build()
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("myreminders", myreminders))
+    application.add_handler(CommandHandler("mysubs", mysubs))
+    application.add_handler(CommandHandler("checkbilling", checkbilling_cmd))
     application.add_handler(CommandHandler("cancel", cancel_await))
+    application.add_handler(PreCheckoutQueryHandler(precheckout_callback))
+    application.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
     application.add_handler(CallbackQueryHandler(button))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_date_input))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
+
+    application.job_queue.run_daily(
+        daily_billing_job,
+        time=time(hour=7, minute=0, tzinfo=timezone.utc),
+        name="daily_billing_check",
+    )
+
     application.run_polling()
 
 if __name__ == "__main__":
