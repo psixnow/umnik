@@ -2,19 +2,15 @@ import os
 import io
 import re
 import csv
-import json
-import hmac
 import asyncio
-import hashlib
 import sqlite3
 import threading
-from urllib.parse import parse_qsl
 from datetime import datetime, timedelta, date, time, timezone
 from zoneinfo import ZoneInfo
-from flask import Flask, request, jsonify, send_file
+from flask import Flask
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
-    LabeledPrice, InputFile, WebAppInfo, MenuButtonWebApp
+    LabeledPrice, InputFile
 )
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
@@ -22,12 +18,6 @@ from telegram.ext import (
 )
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "ВСТАВЬТЕ_СЮДА_ВАШ_ТОКЕН")
-BASE_URL = (
-    os.environ.get("BASE_URL")
-    or os.environ.get("RENDER_EXTERNAL_URL")
-    or "https://umnik.onrender.com"
-).rstrip("/")
-
 DB_PATH = "subscriptions.db"
 
 ADMIN_IDS = [
@@ -579,128 +569,12 @@ def db_get_savings(user_id):
     conn.close()
     return count, total
 
-# --- Проверка initData Telegram WebApp ---
-def verify_telegram_init_data(init_data: str, bot_token: str):
-    try:
-        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
-        received_hash = parsed.pop("hash", None)
-        if not received_hash:
-            return None
-        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
-        secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-        calculated_hash = hmac.new(
-            secret_key, data_check_string.encode(), hashlib.sha256
-        ).hexdigest()
-        if hmac.compare_digest(calculated_hash, received_hash):
-            user = json.loads(parsed.get("user", "{}"))
-            return user.get("id")
-    except Exception:
-        return None
-    return None
-
-# --- Flask + Mini App ---
+# --- Flask (заглушка для Render) ---
 app = Flask(__name__)
 
 @app.route("/")
 def home():
     return "Bot is running."
-
-@app.route("/miniapp")
-def miniapp():
-    return send_file("miniapp.html")
-
-@app.route("/api/summary", methods=["POST"])
-def api_summary():
-    data = request.get_json(silent=True) or {}
-    init_data = data.get("initData", "")
-    user_id = verify_telegram_init_data(init_data, TOKEN)
-    if not user_id:
-        return jsonify({"error": "unauthorized"}), 401
-
-    profile = db_get_user_profile(user_id)
-    name = profile[2] if profile and profile[2] else "Пользователь"
-
-    subs_raw = db_get_subs(user_id)
-    today = get_user_today(user_id)
-
-    subs = []
-    total_monthly = 0.0
-    frozen_monthly = 0.0
-    by_cat = {}
-
-    for sub in subs_raw:
-        sub_id, service_key, sub_name, cost, cycle_days, next_date_str, is_frozen = sub
-        m = monthly_cost(cost, cycle_days)
-        next_date = date.fromisoformat(next_date_str)
-        days_left = (next_date - today).days
-        cat = guess_category(service_key, sub_name)
-
-        subs.append({
-            "id": sub_id,
-            "name": sub_name,
-            "cost": cost,
-            "cycle_days": cycle_days,
-            "monthly": round(m, 2),
-            "next_date": next_date.strftime("%d.%m.%Y"),
-            "days_left": days_left,
-            "is_frozen": bool(is_frozen),
-            "category": cat,
-        })
-
-        if is_frozen:
-            frozen_monthly += m
-        else:
-            total_monthly += m
-            by_cat[cat] = by_cat.get(cat, 0.0) + m
-
-    horizon = today + timedelta(days=30)
-    by_date = {}
-    for sub in subs_raw:
-        sub_id, service_key, sub_name, cost, cycle_days, next_date_str, is_frozen = sub
-        if is_frozen:
-            continue
-        next_date = date.fromisoformat(next_date_str)
-        d = next_date
-        while d <= horizon:
-            if d >= today:
-                by_date.setdefault(d, []).append((sub_name, cost))
-            d += timedelta(days=cycle_days)
-
-    calendar = []
-    for i in range(30):
-        d = today + timedelta(days=i)
-        items = by_date.get(d, [])
-        day_sum = sum(c for _, c in items)
-        is_danger = len(items) >= 2 or (total_monthly > 0 and day_sum >= total_monthly * 0.4)
-        calendar.append({
-            "date": d.isoformat(),
-            "day": d.day,
-            "weekday": d.weekday(),
-            "sum": round(day_sum, 2),
-            "danger": bool(is_danger),
-            "items": [n for n, _ in items],
-        })
-
-    by_category = []
-    for cat, val in sorted(by_cat.items(), key=lambda x: -x[1]):
-        pct = (val / total_monthly * 100) if total_monthly else 0
-        by_category.append({
-            "category": cat,
-            "monthly": round(val, 2),
-            "pct": round(pct, 1),
-        })
-
-    return jsonify({
-        "user": {"name": name, "is_pro": db_is_pro(user_id)},
-        "totals": {
-            "monthly": round(total_monthly, 2),
-            "yearly": round(total_monthly * 12, 2),
-            "frozen_monthly": round(frozen_monthly, 2),
-        },
-        "subs": subs,
-        "calendar": calendar,
-        "by_category": by_category,
-    })
 
 def run_flask():
     port = int(os.environ.get("PORT", 10000))
@@ -709,7 +583,6 @@ def run_flask():
 # --- Клавиатуры ---
 def main_menu_keyboard(user_id=None):
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📱 Открыть приложение", web_app=WebAppInfo(url=f"{BASE_URL}/miniapp"))],
         [InlineKeyboardButton("📊 Мои расходы", callback_data="tracker")],
         [InlineKeyboardButton("➕ Добавить подписку", callback_data="addsub_start")],
         [InlineKeyboardButton("🎯 Детокс и Календарь", callback_data="smart_hub")],
@@ -1019,7 +892,7 @@ def build_analytics(user_id):
     kb.append([InlineKeyboardButton("🏠 В главное меню", callback_data="back")])
     return "\n".join(lines), InlineKeyboardMarkup(kb)
 
-# --- Новые фишки: Календарь, Детокс, Копилка ---
+# --- Фишки: Календарь, Детокс, Копилка ---
 def build_calendar(user_id):
     subs = [s for s in db_get_subs(user_id) if not s[6]]
     if not subs:
@@ -2709,29 +2582,12 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-# --- Инициализация меню WebApp ---
-async def post_init(application: Application):
-    try:
-        await application.bot.set_chat_menu_button(
-            menu_button=MenuButtonWebApp(
-                text="Подписки",
-                web_app=WebAppInfo(url=f"{BASE_URL}/miniapp"),
-            )
-        )
-    except Exception:
-        pass
-
 # --- Запуск ---
 def main():
     db_init()
     threading.Thread(target=run_flask, daemon=True).start()
 
-    application = (
-        Application.builder()
-        .token(TOKEN)
-        .post_init(post_init)
-        .build()
-    )
+    application = Application.builder().token(TOKEN).build()
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("myid", myid_cmd))
     application.add_handler(CommandHandler("admin", admin_cmd))
