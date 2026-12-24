@@ -2,15 +2,19 @@ import os
 import io
 import re
 import csv
+import json
+import hmac
 import asyncio
+import hashlib
 import sqlite3
 import threading
+from urllib.parse import parse_qsl
 from datetime import datetime, timedelta, date, time, timezone
 from zoneinfo import ZoneInfo
-from flask import Flask
+from flask import Flask, request, jsonify, send_file
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
-    LabeledPrice, InputFile
+    LabeledPrice, InputFile, WebAppInfo, MenuButtonWebApp
 )
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
@@ -18,6 +22,12 @@ from telegram.ext import (
 )
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "ВСТАВЬТЕ_СЮДА_ВАШ_ТОКЕН")
+BASE_URL = (
+    os.environ.get("BASE_URL")
+    or os.environ.get("RENDER_EXTERNAL_URL")
+    or "https://umnik.onrender.com"
+).rstrip("/")
+
 DB_PATH = "subscriptions.db"
 
 ADMIN_IDS = [
@@ -34,6 +44,7 @@ FAMILY_MAX_MEMBERS = 3
 # --- Цены в Telegram Stars (XTR) ---
 PRICE_MONTH_STARS = 100
 PRICE_YEAR_STARS = 800
+PRICE_FAMILY_MONTH_STARS = 180
 RECURRING_PERIOD_SEC = 2592000  # 30 дней
 
 # --- Часовые пояса ---
@@ -176,7 +187,6 @@ def db_init():
             is_frozen INTEGER DEFAULT 0
         )
     """)
-    # Миграция для существующих баз
     cur.execute("PRAGMA table_info(subs)")
     cols = [r[1] for r in cur.fetchall()]
     if "is_frozen" not in cols:
@@ -220,6 +230,16 @@ def db_init():
             user_id INTEGER NOT NULL,
             month TEXT NOT NULL,
             total_monthly REAL NOT NULL,
+            created_at TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS savings_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            monthly_amount REAL NOT NULL,
+            action TEXT NOT NULL,
             created_at TEXT
         )
     """)
@@ -400,6 +420,18 @@ def db_get_subs(user_id):
     conn.close()
     return rows
 
+def db_get_sub_by_id(sub_id, user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, service_key, name, cost, cycle_days, next_date, is_frozen FROM subs "
+        "WHERE id = ? AND user_id = ?",
+        (sub_id, user_id),
+    )
+    row = cur.fetchone()
+    conn.close()
+    return row
+
 def db_get_all_subs():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -525,26 +557,166 @@ def db_save_snapshot(user_id, month_str, total_monthly):
         conn.commit()
     conn.close()
 
-# --- Flask ---
+def db_log_saving(user_id, name, monthly_amount, action):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO savings_log (user_id, name, monthly_amount, action, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (user_id, name, monthly_amount, action, now_naive().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+def db_get_savings(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT COUNT(*), COALESCE(SUM(monthly_amount), 0) FROM savings_log WHERE user_id = ?",
+        (user_id,),
+    )
+    count, total = cur.fetchone()
+    conn.close()
+    return count, total
+
+# --- Проверка initData Telegram WebApp ---
+def verify_telegram_init_data(init_data: str, bot_token: str):
+    try:
+        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = parsed.pop("hash", None)
+        if not received_hash:
+            return None
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+        secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+        calculated_hash = hmac.new(
+            secret_key, data_check_string.encode(), hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(calculated_hash, received_hash):
+            user = json.loads(parsed.get("user", "{}"))
+            return user.get("id")
+    except Exception:
+        return None
+    return None
+
+# --- Flask + Mini App ---
 app = Flask(__name__)
 
 @app.route("/")
 def home():
     return "Bot is running."
 
+@app.route("/miniapp")
+def miniapp():
+    return send_file("miniapp.html")
+
+@app.route("/api/summary", methods=["POST"])
+def api_summary():
+    data = request.get_json(silent=True) or {}
+    init_data = data.get("initData", "")
+    user_id = verify_telegram_init_data(init_data, TOKEN)
+    if not user_id:
+        return jsonify({"error": "unauthorized"}), 401
+
+    profile = db_get_user_profile(user_id)
+    name = profile[2] if profile and profile[2] else "Пользователь"
+
+    subs_raw = db_get_subs(user_id)
+    today = get_user_today(user_id)
+
+    subs = []
+    total_monthly = 0.0
+    frozen_monthly = 0.0
+    by_cat = {}
+
+    for sub in subs_raw:
+        sub_id, service_key, sub_name, cost, cycle_days, next_date_str, is_frozen = sub
+        m = monthly_cost(cost, cycle_days)
+        next_date = date.fromisoformat(next_date_str)
+        days_left = (next_date - today).days
+        cat = guess_category(service_key, sub_name)
+
+        subs.append({
+            "id": sub_id,
+            "name": sub_name,
+            "cost": cost,
+            "cycle_days": cycle_days,
+            "monthly": round(m, 2),
+            "next_date": next_date.strftime("%d.%m.%Y"),
+            "days_left": days_left,
+            "is_frozen": bool(is_frozen),
+            "category": cat,
+        })
+
+        if is_frozen:
+            frozen_monthly += m
+        else:
+            total_monthly += m
+            by_cat[cat] = by_cat.get(cat, 0.0) + m
+
+    horizon = today + timedelta(days=30)
+    by_date = {}
+    for sub in subs_raw:
+        sub_id, service_key, sub_name, cost, cycle_days, next_date_str, is_frozen = sub
+        if is_frozen:
+            continue
+        next_date = date.fromisoformat(next_date_str)
+        d = next_date
+        while d <= horizon:
+            if d >= today:
+                by_date.setdefault(d, []).append((sub_name, cost))
+            d += timedelta(days=cycle_days)
+
+    calendar = []
+    for i in range(30):
+        d = today + timedelta(days=i)
+        items = by_date.get(d, [])
+        day_sum = sum(c for _, c in items)
+        is_danger = len(items) >= 2 or (total_monthly > 0 and day_sum >= total_monthly * 0.4)
+        calendar.append({
+            "date": d.isoformat(),
+            "day": d.day,
+            "weekday": d.weekday(),
+            "sum": round(day_sum, 2),
+            "danger": bool(is_danger),
+            "items": [n for n, _ in items],
+        })
+
+    by_category = []
+    for cat, val in sorted(by_cat.items(), key=lambda x: -x[1]):
+        pct = (val / total_monthly * 100) if total_monthly else 0
+        by_category.append({
+            "category": cat,
+            "monthly": round(val, 2),
+            "pct": round(pct, 1),
+        })
+
+    return jsonify({
+        "user": {"name": name, "is_pro": db_is_pro(user_id)},
+        "totals": {
+            "monthly": round(total_monthly, 2),
+            "yearly": round(total_monthly * 12, 2),
+            "frozen_monthly": round(frozen_monthly, 2),
+        },
+        "subs": subs,
+        "calendar": calendar,
+        "by_category": by_category,
+    })
+
 def run_flask():
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
 
 # --- Клавиатуры ---
-def main_menu_keyboard():
+def main_menu_keyboard(user_id=None):
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📱 Открыть приложение", web_app=WebAppInfo(url=f"{BASE_URL}/miniapp"))],
         [InlineKeyboardButton("📊 Мои расходы", callback_data="tracker")],
         [InlineKeyboardButton("➕ Добавить подписку", callback_data="addsub_start")],
+        [InlineKeyboardButton("🎯 Детокс и Календарь", callback_data="smart_hub")],
         [InlineKeyboardButton("⏰ Напоминания", callback_data="reminders_menu")],
         [InlineKeyboardButton("📖 Как отменить", callback_data="instructions_menu")],
         [InlineKeyboardButton("🌍 Часовой пояс", callback_data="tz_menu")],
-        [InlineKeyboardButton("👨‍👩‍👧 Семья", callback_data="family_menu")],
+        [InlineKeyboardButton("👨‍👩‍👧 Семья и доступ", callback_data="family_menu")],
         [InlineKeyboardButton("⚖️ Права и возврат", callback_data="legal_menu")],
         [InlineKeyboardButton("💎 Премиум", callback_data="premium_menu")],
     ])
@@ -600,9 +772,9 @@ def addsub_cycle_keyboard():
 
 def premium_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"⭐ 30 дней (авто) — {PRICE_MONTH_STARS} Stars", callback_data="buy:month")],
-        [InlineKeyboardButton(f"⭐ 365 дней — {PRICE_YEAR_STARS} Stars", callback_data="buy:year")],
-        [InlineKeyboardButton("👨‍👩‍👧 Семейный доступ", callback_data="family_menu")],
+        [InlineKeyboardButton(f"⭐ Личный: 30 дней (авто) — {PRICE_MONTH_STARS} Stars", callback_data="buy:month")],
+        [InlineKeyboardButton(f"⭐ Личный: 365 дней — {PRICE_YEAR_STARS} Stars", callback_data="buy:year")],
+        [InlineKeyboardButton(f"👨‍👩‍👧 Семейный: 30 дней (авто) — {PRICE_FAMILY_MONTH_STARS} Stars", callback_data="buy:family_month")],
         [InlineKeyboardButton("◀️ В главное меню", callback_data="back")],
     ])
 
@@ -626,6 +798,21 @@ def admin_menu_keyboard():
 def legal_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📄 Скачать шаблон претензии", callback_data="legal_template")],
+        [InlineKeyboardButton("◀️ В главное меню", callback_data="back")],
+    ])
+
+def smart_hub_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📅 Календарь опасных дней", callback_data="smart_calendar")],
+        [InlineKeyboardButton("🎯 Детокс-аудит подписок", callback_data="detox_start")],
+        [InlineKeyboardButton("🏆 Копилка экономии", callback_data="smart_savings")],
+        [InlineKeyboardButton("◀️ В главное меню", callback_data="back")],
+    ])
+
+def family_upsell_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"⭐ Купить Семейный Премиум — {PRICE_FAMILY_MONTH_STARS} Stars/мес", callback_data="buy:family_month")],
+        [InlineKeyboardButton("🔑 У меня есть код семьи", callback_data="family_enter_code")],
         [InlineKeyboardButton("◀️ В главное меню", callback_data="back")],
     ])
 
@@ -789,7 +976,6 @@ def build_analytics(user_id):
     if frozen_count:
         lines.append(f"⏸ Заморожено подписок: <b>{frozen_count}</b> (~{frozen_monthly:.0f} ₽/мес экономии)")
 
-    # --- Советник по экономии ---
     tips = []
     if media_count >= 2:
         media_total = sum(c for _, c in active_media_costs)
@@ -813,7 +999,6 @@ def build_analytics(user_id):
         for t in tips:
             lines.append(f"• {t}")
 
-    # --- Динамика к прошлому снапшоту ---
     current_month = today.strftime("%Y-%m")
     last_snap = db_get_last_snapshot(user_id)
     if last_snap:
@@ -833,6 +1018,148 @@ def build_analytics(user_id):
     kb = [[InlineKeyboardButton("📤 Экспорт в CSV", callback_data="export_csv")]]
     kb.append([InlineKeyboardButton("🏠 В главное меню", callback_data="back")])
     return "\n".join(lines), InlineKeyboardMarkup(kb)
+
+# --- Новые фишки: Календарь, Детокс, Копилка ---
+def build_calendar(user_id):
+    subs = [s for s in db_get_subs(user_id) if not s[6]]
+    if not subs:
+        return "📭 Нет активных подписок для прогноза.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("◀️ Назад", callback_data="smart_hub")],
+        ])
+
+    today = get_user_today(user_id)
+    horizon = today + timedelta(days=30)
+    by_date = {}
+    total_monthly = sum(monthly_cost(s[3], s[4]) for s in subs)
+
+    for sub in subs:
+        sub_id, service_key, name, cost, cycle_days, next_date_str, _ = sub
+        next_date = date.fromisoformat(next_date_str)
+        d = next_date
+        while d <= horizon:
+            if d >= today:
+                by_date.setdefault(d, []).append((name, cost))
+            d += timedelta(days=cycle_days)
+
+    if not by_date:
+        return "📅 В ближайшие 30 дней списаний не ожидается.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("◀️ Назад", callback_data="smart_hub")],
+        ])
+
+    lines = [
+        "📅 <b>Календарь списаний (30 дней)</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for d in sorted(by_date.keys()):
+        items = by_date[d]
+        day_sum = sum(c for _, c in items)
+        is_red = len(items) >= 2 or (total_monthly > 0 and day_sum >= total_monthly * 0.4)
+        prefix = "🔴" if is_red else "🟢"
+        names_str = ", ".join(f"{n} ({c:.0f} ₽)" for n, c in items)
+        lines.append(f"{prefix} <b>{d.strftime('%d.%m')}</b> — <b>{day_sum:.0f} ₽</b>\n   {names_str}")
+
+    red_days = sum(
+        1 for d, items in by_date.items()
+        if len(items) >= 2 or (total_monthly > 0 and sum(c for _, c in items) >= total_monthly * 0.4)
+    )
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(f"🔴 Опасных дней (2+ списания или крупная сумма): <b>{red_days}</b>")
+    lines.append("💡 В такие дни деньги уходят пачкой — держите запас на карте.")
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("◀️ Назад", callback_data="smart_hub")],
+        [InlineKeyboardButton("🏠 В главное меню", callback_data="back")],
+    ])
+    return "\n".join(lines), kb
+
+def build_savings_view(user_id):
+    count, total = db_get_savings(user_id)
+    lines = [
+        "🏆 <b>Копилка экономии</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"Действий по экономии: <b>{count}</b>",
+        f"Сэкономлено в месяц: <b>~{total:.0f} ₽</b>",
+        f"Потенциал за год: <b>~{total * 12:.0f} ₽</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "Сюда попадают суммы замороженных и удалённых подписок. Замораживайте лишнее — и копилка растёт.",
+    ]
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📅 Календарь", callback_data="smart_calendar")],
+        [InlineKeyboardButton("🎯 Детокс-аудит", callback_data="detox_start")],
+        [InlineKeyboardButton("◀️ Назад", callback_data="smart_hub")],
+    ])
+    return "\n".join(lines), kb
+
+async def show_detox_question(query, context):
+    queue = context.user_data.get("detox_queue", [])
+    idx = context.user_data.get("detox_index", 0)
+    if idx >= len(queue):
+        await finish_detox(query, context)
+        return
+    sub_id = queue[idx]
+    sub = db_get_sub_by_id(sub_id, query.from_user.id)
+    if not sub:
+        context.user_data["detox_index"] = idx + 1
+        await show_detox_question(query, context)
+        return
+    _, service_key, name, cost, cycle_days, next_date_str, is_frozen = sub
+    m = monthly_cost(cost, cycle_days)
+    total_q = len(queue)
+    text = (
+        f"🎯 <b>Детокс-аудит</b> ({idx + 1} из {total_q})\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"Сервис: <b>{name}</b>\n"
+        f"Стоимость: <b>{m:.0f} ₽/мес</b> (~{m * 12:.0f} ₽/год)\n\n"
+        "Как часто вы этим реально пользуетесь?"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Часто", callback_data=f"detox_ans:{sub_id}:yes")],
+        [InlineKeyboardButton("🤔 Редко", callback_data=f"detox_ans:{sub_id}:rare")],
+        [InlineKeyboardButton("❌ Не пользуюсь", callback_data=f"detox_ans:{sub_id}:no")],
+        [InlineKeyboardButton("⏹ Прервать аудит", callback_data="smart_hub")],
+    ])
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+
+async def finish_detox(query, context):
+    wasted = context.user_data.get("detox_wasted", [])
+    context.user_data.pop("detox_queue", None)
+    context.user_data.pop("detox_index", None)
+    context.user_data.pop("detox_wasted", None)
+
+    if not wasted:
+        text = (
+            "🎉 <b>Детокс завершён!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Вы активно пользуетесь всеми подписками. Отличный баланс!"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("◀️ Назад", callback_data="smart_hub")],
+        ])
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    total_save = sum(m for _, m, _ in wasted)
+    lines = [
+        "🎯 <b>Детокс завершён!</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"Подписок, которые вы не используете или используете редко: <b>{len(wasted)}</b>",
+        f"Потенциальная экономия: <b>~{total_save:.0f} ₽/мес</b> (~{total_save * 12:.0f} ₽/год)",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "Рекомендую заморозить или отменить:",
+    ]
+    kb_rows = []
+    for sub_id, m, name in wasted:
+        lines.append(f"• <b>{name}</b> — {m:.0f} ₽/мес")
+        kb_rows.append([InlineKeyboardButton(
+            f"⏸ Заморозить «{name}»",
+            callback_data=f"freeze:{sub_id}",
+        )])
+    kb_rows.append([InlineKeyboardButton("◀️ Назад", callback_data="smart_hub")])
+    await query.edit_message_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(kb_rows),
+    )
 
 # --- Напоминания и списания ---
 async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
@@ -920,8 +1247,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("awaiting_date", None)
     context.user_data.pop("admin_state", None)
     context.user_data.pop("pending_import", None)
+    context.user_data.pop("detox_queue", None)
+    context.user_data.pop("detox_index", None)
+    context.user_data.pop("detox_wasted", None)
 
-    # Обработка диплинка family_<owner_id>
     if context.args and context.args[0].startswith("family_"):
         raw = context.args[0].replace("family_", "", 1)
         if raw.isdigit():
@@ -944,7 +1273,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         build_main_menu(user_id),
         parse_mode="HTML",
-        reply_markup=main_menu_keyboard(),
+        reply_markup=main_menu_keyboard(user_id),
     )
 
 async def myid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1037,13 +1366,16 @@ async def cancel_await(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("awaiting_date", None)
     context.user_data.pop("admin_state", None)
     context.user_data.pop("pending_import", None)
+    context.user_data.pop("detox_queue", None)
+    context.user_data.pop("detox_index", None)
+    context.user_data.pop("detox_wasted", None)
     await update.message.reply_text("Отменено.", reply_markup=back_keyboard())
 
 # --- Платежи ---
 async def send_star_invoice(chat_id, context, plan):
     if plan == "month":
-        title = "Премиум на 30 дней (автопродление)"
-        desc = "Безлимитные подписки, напоминания, семья до 3 человек, аналитика. Продлевается автоматически."
+        title = "Личный Премиум на 30 дней (автопродление)"
+        desc = "Безлимитные подписки, напоминания, аналитика и детокс. Продлевается автоматически."
         amount = PRICE_MONTH_STARS
         payload = "pro_month"
         await context.bot.send_invoice(
@@ -1056,9 +1388,24 @@ async def send_star_invoice(chat_id, context, plan):
             prices=[LabeledPrice(label=title, amount=amount)],
             subscription_period=RECURRING_PERIOD_SEC,
         )
+    elif plan == "family_month":
+        title = "Семейный Премиум на 30 дней (автопродление)"
+        desc = "Премиум для вас и ещё 3 человек. До 4 аккаунтов по цене 45 Stars с человека."
+        amount = PRICE_FAMILY_MONTH_STARS
+        payload = "pro_family_month"
+        await context.bot.send_invoice(
+            chat_id=chat_id,
+            title=title,
+            description=desc,
+            payload=payload,
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label=title, amount=amount)],
+            subscription_period=RECURRING_PERIOD_SEC,
+        )
     else:
         title = "Премиум на 365 дней"
-        desc = "Год без ограничений: подписки, напоминания, семья до 3 человек, аналитика."
+        desc = "Год без ограничений: подписки, напоминания, аналитика, детокс и семья до 3 человек."
         amount = PRICE_YEAR_STARS
         payload = "pro_year"
         await context.bot.send_invoice(
@@ -1080,7 +1427,10 @@ async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE)
     payload = payment.invoice_payload
     user_id = update.effective_user.id
 
-    days = 30 if payload in ("pro_month", "pro_recurring") else 365
+    if payload in ("pro_month", "pro_family_month"):
+        days = 30
+    else:
+        days = 365
     current = db_get_pro_until(user_id)
     base = current if current and current > now_naive() else now_naive()
     new_until = base + timedelta(days=days)
@@ -1090,11 +1440,17 @@ async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if getattr(payment, "is_recurring", False) or getattr(payment, "is_first_recurring", False):
         recurring_note = "\n🔄 Автопродление активно. Следующее списание произойдёт автоматически через 30 дней."
 
+    family_note = ""
+    if payload == "pro_family_month":
+        family_note = (
+            "\n\n👨‍👩‍👧 <b>Семейный доступ активирован!</b>\n"
+            "Откройте «👨‍👩‍👧 Семья и доступ» — там ваш код приглашения и ссылка для до 3 участников."
+        )
+
     await update.message.reply_text(
         "🎉 <b>Оплата прошла успешно!</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"Премиум активен до <b>{new_until.strftime('%d.%m.%Y')}</b>.{recurring_note}\n\n"
-        "Теперь вам доступны безлимитные подписки, напоминания, семейный доступ и аналитика.",
+        f"Премиум активен до <b>{new_until.strftime('%d.%m.%Y')}</b>.{recurring_note}{family_note}",
         parse_mode="HTML",
         reply_markup=back_keyboard(),
     )
@@ -1171,7 +1527,7 @@ async def adm_show_stats(query, context):
         f"💰 Суммарный оборот активных подписок: <b>~{total_monthly_volume:.0f} ₽/мес</b>\n"
         f"   (~{total_monthly_volume * 12:.0f} ₽/год)\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"💵 Цены: {PRICE_MONTH_STARS} Stars/мес (авто), {PRICE_YEAR_STARS} Stars/год"
+        f"💵 Цены: личный {PRICE_MONTH_STARS} Stars/мес, семейный {PRICE_FAMILY_MONTH_STARS} Stars/мес, год {PRICE_YEAR_STARS} Stars"
     )
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🔄 Обновить", callback_data="adm_stats")],
@@ -1196,10 +1552,7 @@ async def adm_show_users(query, context):
     keyboard = []
     for uid, username, first_name, last_seen in users:
         uname = f"@{username}" if username else (first_name or "—")
-        if db_is_pro(uid):
-            status = "💎 pro"
-        else:
-            status = "🆓 free"
+        status = "💎 pro" if db_is_pro(uid) else "🆓 free"
         subs_count = db_get_subs_count(uid)
         tz_label = TZ_PRESETS.get(db_get_tz(uid), db_get_tz(uid))
         lines.append(f"• <code>{uid}</code> — {uname} | {status} | подписок: {subs_count} | {tz_label}")
@@ -1247,6 +1600,7 @@ async def adm_show_user_card(query, context, uid):
         family_info = f"\n👨‍👩‍👧 В семье у: <code>{owner}</code>"
     if members:
         family_info += f"\n👨‍👩‍👧 Участников: {len(members)}"
+    saved_cnt, saved_sum = db_get_savings(uid)
 
     text = (
         f"👤 <b>Пользователь {uid}</b>\n"
@@ -1255,7 +1609,8 @@ async def adm_show_user_card(query, context, uid):
         f"Статус: {status}\n"
         f"🌍 Часовой пояс: <b>{tz_label}</b>{family_info}\n"
         f"Подписок в трекере: <b>{len(subs)}</b>\n"
-        f"Расходы: <b>~{subs_monthly:.0f} ₽/мес</b>"
+        f"Расходы: <b>~{subs_monthly:.0f} ₽/мес</b>\n"
+        f"🏆 В копилке: <b>~{saved_sum:.0f} ₽/мес</b> ({saved_cnt} действ.)"
     )
     kb = InlineKeyboardMarkup([
         [
@@ -1271,42 +1626,69 @@ async def adm_show_user_card(query, context, uid):
 # --- Семейный экран ---
 async def build_family_view(user_id, context):
     owner_id = db_get_family_owner(user_id)
-    members = db_get_family_members(user_id)
     pro_until = db_get_pro_until(user_id)
-    is_owner_pro = pro_until and pro_until > now_naive()
+    is_owner_pro = bool(pro_until and pro_until > now_naive())
 
+    if owner_id:
+        lines = [
+            "👨‍👩‍👧 <b>Семейный доступ</b>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"Вы подключены к семье пользователя <code>{owner_id}</code>.",
+            "Все Премиум-функции доступны вам бесплатно, пока у владельца активен Премиум.",
+        ]
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Выйти из семьи", callback_data="family_leave")],
+            [InlineKeyboardButton("◀️ В главное меню", callback_data="back")],
+        ])
+        return "\n".join(lines), kb
+
+    if not is_owner_pro:
+        monthly_individual_4 = PRICE_MONTH_STARS * 4
+        saving = monthly_individual_4 - PRICE_FAMILY_MONTH_STARS
+        per_person = PRICE_FAMILY_MONTH_STARS / 4
+        text = (
+            "👨‍👩‍👧 <b>Семейный Премиум</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Подключите Премиум для себя и ещё <b>3 человек</b> (всего 4 аккаунта).\n\n"
+            f"💰 Стоимость: <b>{PRICE_FAMILY_MONTH_STARS} Stars/мес</b>\n"
+            f"👤 В пересчёте: всего <b>~{per_person:.0f} Stars с человека</b>\n"
+            f"📉 Выгода против 4 личных подписок: <b>экономия {saving} Stars/мес</b> "
+            f"(в год ~{saving * 12} Stars)\n\n"
+            "Что получает каждый участник:\n"
+            "• ♾ Безлимитные подписки в трекере\n"
+            "• ⏸ Заморозка подписок\n"
+            "• 🎯 Детокс-аудит, календарь опасных дней и копилка экономии\n"
+            "• 📈 Расширенная аналитика и CSV\n"
+            "• ⚠️ Ранние предупреждения о списаниях\n\n"
+            "Если вам уже дали код семьи — введите его ниже."
+        )
+        return text, family_upsell_keyboard()
+
+    members = db_get_family_members(user_id)
     lines = [
         "👨‍👩‍👧 <b>Семейный доступ</b>",
         "━━━━━━━━━━━━━━━━━━━━",
+        f"💎 Ваш Премиум активен до <b>{pro_until.strftime('%d.%m.%Y')}</b>",
+        f"\nВаш код приглашения: <code>FAM-{user_id}</code>",
     ]
+    try:
+        bot_username = context.bot.username
+        if bot_username:
+            lines.append(f"Или ссылка: https://t.me/{bot_username}?start=family_{user_id}")
+    except Exception:
+        pass
+
+    lines.append(f"\nУчастники ({len(members)}/{FAMILY_MAX_MEMBERS}):")
     kb_rows = []
+    if not members:
+        lines.append("• Пока никого нет.")
+    for m in members:
+        prof = db_get_user_profile(m)
+        uname = f"@{prof[1]}" if prof and prof[1] else (prof[2] if prof and prof[2] else str(m))
+        lines.append(f"• <code>{m}</code> — {uname}")
+        kb_rows.append([InlineKeyboardButton(f"❌ Удалить {m}", callback_data=f"family_rm:{m}")])
 
-    if owner_id:
-        lines.append(f"Вы подключены к семье пользователя <code>{owner_id}</code>.")
-        lines.append("Все Премиум-функции доступны вам бесплатно, пока у владельца активен Премиум.")
-        kb_rows.append([InlineKeyboardButton("❌ Выйти из семьи", callback_data="family_leave")])
-    else:
-        if is_owner_pro:
-            lines.append(f"💎 Ваш Премиум активен до <b>{pro_until.strftime('%d.%m.%Y')}</b>")
-        else:
-            lines.append("🆓 У вас бесплатный тариф. Семейный доступ доступен владельцам Премиума.")
-        lines.append(f"\nВаш код приглашения: <code>FAM-{user_id}</code>")
-        try:
-            bot_username = context.bot.username
-            if bot_username:
-                lines.append(f"Или ссылка: https://t.me/{bot_username}?start=family_{user_id}")
-        except Exception:
-            pass
-        lines.append(f"\nУчастники ({len(members)}/{FAMILY_MAX_MEMBERS}):")
-        if not members:
-            lines.append("• Пока никого нет.")
-        for m in members:
-            prof = db_get_user_profile(m)
-            uname = f"@{prof[1]}" if prof and prof[1] else (prof[2] if prof and prof[2] else str(m))
-            lines.append(f"• <code>{m}</code> — {uname}")
-            kb_rows.append([InlineKeyboardButton(f"❌ Удалить {m}", callback_data=f"family_rm:{m}")])
-        kb_rows.append([InlineKeyboardButton("➕ Ввести код семьи", callback_data="family_enter_code")])
-
+    kb_rows.append([InlineKeyboardButton("➕ Ввести код семьи (если вы участник)", callback_data="family_enter_code")])
     kb_rows.append([InlineKeyboardButton("◀️ В главное меню", callback_data="back")])
     return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
 
@@ -1314,7 +1696,6 @@ async def build_family_view(user_id, context):
 def parse_sms_spending(text):
     if not text:
         return None
-    # Проверяем наличие суммы
     m = re.search(r"(\d+(?:[.,]\d{1,2})?)\s*(?:₽|руб\.?|rub|rub\.)", text, re.IGNORECASE)
     if not m:
         return None
@@ -1326,17 +1707,13 @@ def parse_sms_spending(text):
     if amount <= 0 or amount > 1000000:
         return None
 
-    # Пытаемся выделить название
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    name = "Импортированная подписка"
-    # Ищем ключевые слова
     cleaned = text
     cleaned = re.sub(r"\d+(?:[.,]\d{1,2})?\s*(?:₽|руб\.?|rub|rub\.)", "", cleaned, flags=re.IGNORECASE)
     for kw in ("списание", "оплата", "покупка", "платеж", "подписка", "продление"):
         cleaned = re.sub(kw, "", cleaned, flags=re.IGNORECASE)
-    # Берём первое осмысленное слово с заглавной или длинное слово
     words = re.findall(r"[A-Za-zА-Яа-яЁё0-9\+\.\-]{3,}", cleaned)
     bank_words = {"сбербанк", "сбер", "тинькофф", "тбанк", "альфа", "банк", "карта", "операция", "баланс"}
+    name = "Импортированная подписка"
     for w in words:
         if w.lower() not in bank_words:
             name = w.capitalize()[:40]
@@ -1353,7 +1730,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("admin_state", None)
     user_id = query.from_user.id
 
-    # --- Админские кнопки ---
     if data.startswith("adm_"):
         if not db_is_admin(user_id):
             await query.edit_message_text("⛔ Доступ запрещён.")
@@ -1466,10 +1842,98 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    # --- Семья ---
+    if data == "smart_hub":
+        if not db_is_pro(user_id):
+            await query.edit_message_text(
+                "🎯 <b>Детокс и Календарь списаний</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Наша Премиум-фишка, которая помогает реально экономить:\n\n"
+                "📅 <b>Календарь опасных дней</b> — покажет все списания на 30 дней вперёд "
+                "и подсветит дни, когда деньги уходят пачкой.\n"
+                "🎯 <b>Детокс-аудит</b> — пройдёт по вашим подпискам и спросит, чем вы реально пользуетесь. "
+                "Посчитает потенциальную экономию.\n"
+                "🏆 <b>Копилка экономии</b> — считает, сколько вы уже сэкономили на заморозке и отмене.\n\n"
+                "Оформите Премиум, чтобы открыть эти инструменты.",
+                parse_mode="HTML",
+                reply_markup=upsell_keyboard(),
+            )
+            return
+        await query.edit_message_text(
+            "🎯 <b>Детокс и Календарь</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Выберите инструмент:",
+            parse_mode="HTML",
+            reply_markup=smart_hub_keyboard(),
+        )
+        return
+
+    if data == "smart_calendar":
+        if not db_is_pro(user_id):
+            await query.edit_message_text(
+                "🔒 Календарь опасных дней доступен в Премиуме.",
+                parse_mode="HTML",
+                reply_markup=upsell_keyboard(),
+            )
+            return
+        text, kb = build_calendar(user_id)
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data == "smart_savings":
+        if not db_is_pro(user_id):
+            await query.edit_message_text(
+                "🔒 Копилка экономии доступна в Премиуме.",
+                parse_mode="HTML",
+                reply_markup=upsell_keyboard(),
+            )
+            return
+        text, kb = build_savings_view(user_id)
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data == "detox_start":
+        if not db_is_pro(user_id):
+            await query.edit_message_text(
+                "🔒 Детокс-аудит доступен в Премиуме.",
+                parse_mode="HTML",
+                reply_markup=upsell_keyboard(),
+            )
+            return
+        subs = [s for s in db_get_subs(user_id) if not s[6]]
+        if not subs:
+            await query.edit_message_text(
+                "📭 Нет активных подписок для аудита. Сначала добавьте подписки.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("➕ Добавить", callback_data="addsub_start")],
+                    [InlineKeyboardButton("◀️ Назад", callback_data="smart_hub")],
+                ]),
+            )
+            return
+        context.user_data["detox_queue"] = [s[0] for s in subs]
+        context.user_data["detox_index"] = 0
+        context.user_data["detox_wasted"] = []
+        await show_detox_question(query, context)
+        return
+
+    if data.startswith("detox_ans:"):
+        _, sub_id_str, ans = data.split(":")
+        sub_id = int(sub_id_str)
+        sub = db_get_sub_by_id(sub_id, user_id)
+        queue = context.user_data.get("detox_queue", [])
+        idx = context.user_data.get("detox_index", 0)
+        if sub and ans in ("rare", "no"):
+            m = monthly_cost(sub[3], sub[4])
+            wasted = context.user_data.setdefault("detox_wasted", [])
+            wasted.append((sub_id, m, sub[2]))
+        context.user_data["detox_index"] = idx + 1
+        await show_detox_question(query, context)
+        return
+
     if data == "family_menu":
         text, kb = await build_family_view(user_id, context)
-        await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+        await query.edit_message_text(
+            text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True
+        )
         return
 
     if data == "family_enter_code":
@@ -1487,7 +1951,12 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if db_get_family_owner(member_id) == user_id:
             db_remove_family_member(member_id)
             text, kb = await build_family_view(user_id, context)
-            await query.edit_message_text("✅ Участник удалён.\n\n" + text, parse_mode="HTML", reply_markup=kb)
+            await query.edit_message_text(
+                "✅ Участник удалён.\n\n" + text,
+                parse_mode="HTML",
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
         else:
             await query.answer("Нет прав", show_alert=True)
         return
@@ -1495,10 +1964,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "family_leave":
         db_remove_family_member(user_id)
         text, kb = await build_family_view(user_id, context)
-        await query.edit_message_text("✅ Вы вышли из семьи.\n\n" + text, parse_mode="HTML", reply_markup=kb)
+        await query.edit_message_text(
+            "✅ Вы вышли из семьи.\n\n" + text,
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
         return
 
-    # --- Юридическая памятка ---
     if data == "legal_menu":
         text = (
             "⚖️ <b>Ваши права при списании за подписки</b>\n"
@@ -1520,7 +1993,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_legal_template(query, context, user_id)
         return
 
-    # --- Импорт ---
     if data == "import_confirm":
         pending = context.user_data.get("pending_import")
         if not pending:
@@ -1561,7 +2033,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Импорт отменён.", reply_markup=back_keyboard())
         return
 
-    # --- Часовой пояс ---
     if data == "tz_menu":
         current_tz = db_get_tz(user_id)
         await query.edit_message_text(
@@ -1588,7 +2059,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # --- Заморозка ---
     if data.startswith("freeze:"):
         if not db_is_pro(user_id):
             await query.edit_message_text(
@@ -1600,10 +2070,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         sub_id = int(data.split(":", 1)[1])
+        sub = db_get_sub_by_id(sub_id, user_id)
+        if sub and not sub[6]:
+            m = monthly_cost(sub[3], sub[4])
+            db_log_saving(user_id, sub[2], m, "frozen")
         db_set_sub_frozen(sub_id, user_id, True)
         text, kb, _ = build_subs_summary(user_id)
         await query.edit_message_text(
-            "⏸ Подписка заморожена. Предупреждения по ней отключены.\n\n" + text,
+            "⏸ Подписка заморожена. Предупреждения отключены, сумма добавлена в копилку экономии.\n\n" + text,
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(kb),
         )
@@ -1620,13 +2094,12 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # --- Обычные кнопки ---
     if data == "back":
         context.user_data.pop("state", None)
         await query.edit_message_text(
             build_main_menu(user_id),
             parse_mode="HTML",
-            reply_markup=main_menu_keyboard(),
+            reply_markup=main_menu_keyboard(user_id),
         )
         return
 
@@ -1727,13 +2200,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Что даёт Премиум:\n"
             "• ♾ Безлимитные подписки в трекере\n"
             "• ⏸ Заморозка подписок\n"
+            "• 🎯 Детокс-аудит, календарь опасных дней, копилка экономии\n"
             "• ♾ Безлимитные напоминания\n"
             "• ⚠️ Предупреждения о списаниях за 3 дня, 1 день и в день оплаты\n"
             "• 📈 Расширенная аналитика и советник по экономии\n"
-            "• 👨‍👩‍👧 Семейный доступ до 3 человек\n"
+            "• 👨‍👩‍👧 Семейный доступ до 3 человек (с тарифом «Семейный»)\n"
             "• 📤 Экспорт в CSV\n\n"
-            f"Стоимость: {PRICE_MONTH_STARS} Stars / 30 дней (автопродление) или {PRICE_YEAR_STARS} Stars / год.\n"
-            "Оплата проходит прямо в Telegram."
+            f"Личный: {PRICE_MONTH_STARS} Stars/30 дней (авто) или {PRICE_YEAR_STARS} Stars/год.\n"
+            f"Семейный: {PRICE_FAMILY_MONTH_STARS} Stars/мес на 4 человек (выгоднее в {PRICE_MONTH_STARS * 4 / PRICE_FAMILY_MONTH_STARS:.1f} раза)."
         )
         await query.edit_message_text(
             text,
@@ -1814,10 +2288,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("delsub:"):
         sub_id = int(data.split(":", 1)[1])
+        sub = db_get_sub_by_id(sub_id, user_id)
+        if sub and not sub[6]:
+            m = monthly_cost(sub[3], sub[4])
+            db_log_saving(user_id, sub[2], m, "deleted")
         db_delete_sub(sub_id, user_id)
         text, kb, _ = build_subs_summary(user_id)
         await query.edit_message_text(
-            "✅ Подписка удалена.\n\n" + text,
+            "✅ Подписка удалена. Сумма добавлена в копилку экономии.\n\n" + text,
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(kb),
         )
@@ -1930,7 +2408,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     user_id = update.effective_user.id
 
-    # 0) Админские состояния
     admin_state = context.user_data.get("admin_state")
     if admin_state:
         if not db_is_admin(user_id):
@@ -1998,7 +2475,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         context.user_data.pop("admin_state", None)
 
-    # 1) Ручное напоминание (своя дата)
     awaiting = context.user_data.get("awaiting_date")
     if awaiting:
         parsed = None
@@ -2051,7 +2527,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # 2) Состояния добавления / семьи / переименования импорта
     state = context.user_data.get("state")
     if state:
         stype = state.get("type")
@@ -2195,7 +2670,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    # 3) Автоимпорт SMS / пересланных сообщений
     is_forwarded = bool(
         getattr(update.message, "forward_origin", None)
         or getattr(update.message, "forward_date", None)
@@ -2205,7 +2679,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_forwarded or (has_money and has_keyword):
         parsed = parse_sms_spending(text)
         if parsed:
-            # Проверяем лимит активных подписок для бесплатных
             subs = db_get_subs(user_id)
             active_count = sum(1 for s in subs if not s[6])
             if active_count >= FREE_MAX_SUBS and not db_is_pro(user_id):
@@ -2236,12 +2709,29 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+# --- Инициализация меню WebApp ---
+async def post_init(application: Application):
+    try:
+        await application.bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(
+                text="Подписки",
+                web_app=WebAppInfo(url=f"{BASE_URL}/miniapp"),
+            )
+        )
+    except Exception:
+        pass
+
 # --- Запуск ---
 def main():
     db_init()
     threading.Thread(target=run_flask, daemon=True).start()
 
-    application = Application.builder().token(TOKEN).build()
+    application = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(post_init)
+        .build()
+    )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("myid", myid_cmd))
     application.add_handler(CommandHandler("admin", admin_cmd))
